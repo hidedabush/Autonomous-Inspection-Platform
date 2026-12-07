@@ -1,0 +1,10 @@
+{
+	"autodeskProduct": "Fusion",
+	"type": "script",
+	"author": "AIP ML-CV team",
+	"description": {
+		"": "Export the nut CAD files in data/Nut_dataset to STL meshes for rendering"
+	},
+	"supportedOS": "windows|mac",
+	"editEnabled": true
+}
