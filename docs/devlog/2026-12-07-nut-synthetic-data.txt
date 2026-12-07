@@ -1,0 +1,71 @@
+AIP CHANGE LOG: NUT INSPECTION FROM CAD-RENDERED DATA
+As of 2026-12-07
+
+====================================================================================================
+SUMMARY
+====================================================================================================
+
+Goal: train the PatchCore pipeline to tell a good zinc-plated nut from a defective one, using
+images rendered from our own Fusion CAD (an ideal nut plus cracked, cut, fold, missing-hole and
+missing-thread versions). The decisions behind this are recorded in
+docs/adr/0002-synthetic-nut-data-from-cad.md. Each step below is committed and pushed on
+Nguyen-Edit when its checks pass.
+
+How the pieces will connect:
+
+  Fusion (Windows)             BlenderProc (WSL)                 Python training (WSL)
+  +--------------------+      +---------------------------+     +----------------------------+
+  | fusion_export_     | ---> | render_nut.py             | --> | train_anomaly.py --format  |
+  | meshes.py: 6 STLs  |      | top + side views, random  |     | folder, one model per view |
+  +--------------------+      | pose / light / zinc       |     +----------------------------+
+                              +---------------------------+                  |
+                                                                             v
+                                                  verify_onnx.py (per view) + eval_two_view.py
+                                                  -> TensorRT engines -> C++ TrtClassifier x2
+
+Date        Step  Change                            One line
+----------  ----  --------------------------------  ----------------------------------------------
+2026-12-07  0     Decisions and docs                ADR-0002, this log, data/ and ml/ READMEs
+                                                    updated
+
+The entries below explain each step in the order it was made: the problem, what changed, and how
+it was checked.
+
+====================================================================================================
+STEP 0 - 2026-12-07 - Decisions and documentation
+====================================================================================================
+
+The data plan changed from "MVTec first, then our own data" to "our CAD renders, then real
+photos", and the decisions are now written down before any code.
+
+Problem:
+  ml/README.md planned PatchCore on MVTec AD first. MVTec's metal_nut and the Kaggle synthetic nut
+  set show other nuts under other cameras, and PatchCore only learns what "normal" looks like for
+  the exact part and camera it is trained on.
+
+What changed:
+  - docs/adr/0002-synthetic-nut-data-from-cad.md: decisions D1-D19 (data source, renderer, two
+    camera views, one model per view, zinc finish, fixture, dataset size, backbones, real-photo
+    phase, documentation and commit rules) and their consequences.
+  - data/README.md: rows for the Fusion CAD files and the planned synthetic set v0.1.
+  - ml/README.md: plan line updated to CAD renders -> real station photos -> ONNX.
+  - This log.
+
+Checked:
+  Docs only; no code or build changes.
+
+Decisions still to ask the team about (not assumed):
+  - Render shape: the model input is 256x256, so 1920x1080 frames would be squashed. Crop to the
+    nut, render square, or keep 16:9? (step 3)
+  - Pixel-level defect masks for pixel AUROC: needed in v0.1? (step 3)
+  - Side camera height and distance, and whether one side view is enough as the nut rotates.
+    (step 3)
+  - C++ support for two classifiers per nut: follow-up here or for the C++ team? (after step 5)
+
+====================================================================================================
+KNOWN ISSUES AND FOLLOW-UPS
+====================================================================================================
+
+[ ] Domain gap: render-trained models must be tested on real station photos (ADR D17).
+[ ] Camera spec unknown: renders use a 1920x1080 placeholder until the station cameras are chosen.
+[ ] C++ pipeline runs one classifier; a nut needs two (top + side) with a combined verdict.
