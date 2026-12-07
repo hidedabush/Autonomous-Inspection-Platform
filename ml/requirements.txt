@@ -9,5 +9,7 @@ onnx
 onnxscript   # anomalib's ONNX export needs it
 onnxruntime
 # Optional, for ml/export/verify_onnx.py --tensorrt on a desktop GPU: tensorrt-cu13 (or tensorrt-cu12)
+# Optional, for rendering synthetic data (ml/synthetic/): blenderproc. Its first run downloads
+# Blender 4.2; on Ubuntu/WSL Blender also needs "sudo apt install libsm6 libice6".
 jupyter
 ruff

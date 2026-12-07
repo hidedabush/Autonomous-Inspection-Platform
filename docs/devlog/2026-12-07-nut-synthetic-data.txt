@@ -29,6 +29,8 @@ Date        Step  Change                            One line
                                                     updated
 2026-12-07  1     Fusion mesh export                fusion_export_meshes script exports all 6 nut
                                                     CAD files to STL; meshes checked against ideal
+2026-12-07  2     BlenderProc environment           BlenderProc + Blender 4.2.1 in WSL; test nut
+                                                    render runs on the GPU (CUDA)
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -113,13 +115,56 @@ Checked:
 
 Findings that affect later steps:
   - The cracked mesh is geometrically almost the same as the ideal one; the crack is at most
-    0.07 mm deep or has no width. Raised with the user before rendering.
+    0.07 mm deep or has no width. Decision (user): keep it as is and let the results show
+    whether it is detectable.
   - The fold (0.18 mm) is small. At a 256x256 model input a 12.85 mm nut covers at most about
     0.05 mm per pixel, so fine defects depend on cropping to the nut (open question for step 3).
   - The thread is about 2300 triangles. Whether that looks smooth enough is checked in the first
     renders; the script's REFINEMENT setting is the knob if not.
   - Fusion put its "NewScript" demo (from clicking Create by mistake) and a .vscode debug config
-    into the script folder. Neither is committed (.vscode/ is git-ignored).
+    into the script folder. Neither is committed (.vscode/ is git-ignored); NewScript was then
+    deleted at the user's request.
+
+====================================================================================================
+STEP 2 - 2026-12-07 - BlenderProc environment
+====================================================================================================
+
+BlenderProc now renders the nut meshes on the RTX 4060 from inside WSL, in the same
+~/venvs/aip-ml environment that training uses.
+
+What changed:
+  - blenderproc installed in ~/venvs/aip-ml. Its first run downloaded Blender 4.2.1 LTS into
+    ~/blender/.
+  - ml/requirements.txt: blenderproc noted as optional, with the apt packages it needs.
+  - ml/synthetic/README.md: one-time setup section.
+
+Problems found and fixed:
+  1. Blender wouldn't start: "libSM.so.6: cannot open shared object file". ldd showed libSM and
+     libICE were the only missing libraries. The user ran "sudo apt install -y libsm6 libice6"
+     (sudo needs the user's password, so it can't run from the agent).
+  2. BlenderProc refused the script: "import blenderproc as bproc" must be the very first line,
+     before even a docstring. The render script in step 3 must follow this.
+  3. The first render used the CPU. Blender lists the RTX 4060 as a CUDA device but not as OptiX
+     in WSL, so asking for OptiX fell back to the CPU without an error. Asking for CUDA fixed it.
+
+Checked (a throw-away test script, not committed): the ideal STL was loaded (mm -> m, Y-up ->
+Z-up), given a zinc-like metal material, placed on a plane, and rendered at 640x640 with
+128 samples from a top camera and a side camera.
+
+  Device                       Time for 2 images (including start-up)
+  CPU (OptiX request fell      15.9 s
+  back)
+  GPU, CUDA                    5.0 s
+
+  The images showed the hex, the chamfers and the bore in the right place and size for both
+  views.
+
+Seen in the test images, to fix in step 3:
+  - Far too bright: the test light was much too strong for a 13 mm part, so even the dark
+    fixture rendered white.
+  - Faceted streaks on the chamfers: the mesh needs smooth shading.
+  - The threads are hard to see from straight above; the lighting and camera choices in step 3
+    decide whether "missing thread" is visible.
 
 ====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
