@@ -27,6 +27,8 @@ Date        Step  Change                            One line
 ----------  ----  --------------------------------  ----------------------------------------------
 2026-12-07  0     Decisions and docs                ADR-0002, this log, data/ and ml/ READMEs
                                                     updated
+2026-12-07  1     Fusion mesh export                fusion_export_meshes script exports all 6 nut
+                                                    CAD files to STL; meshes checked against ideal
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -61,6 +63,63 @@ Decisions still to ask the team about (not assumed):
   - Side camera height and distance, and whether one side view is enough as the nut rotates.
     (step 3)
   - C++ support for two classifiers per nut: follow-up here or for the C++ team? (after step 5)
+
+====================================================================================================
+STEP 1 - 2026-12-07 - Fusion mesh export (ml/synthetic/fusion_export_meshes/, new)
+====================================================================================================
+
+A Fusion API script turns the six CAD files into STL meshes that BlenderProc can load; all six
+exported and were checked against the ideal nut.
+
+Files:
+  ml/synthetic/fusion_export_meshes/fusion_export_meshes.py and .manifest (Fusion needs a script
+  in a folder of the same name, so it isn't the flat ml/synthetic/fusion_export_meshes.py the
+  plan named), ml/synthetic/README.md (how to run it).
+
+What the script does:
+  1. Finds data/Nut_dataset from its own place in the repo (asks for the folder if missing).
+  2. Exports each CAD file as one binary STL, high mesh refinement, Fusion's origin kept so all
+     six line up, into data/Nut_dataset/meshes/.
+  3. Writes export_info.json: bounding box in mm, visible/hidden bodies, units, how it was opened.
+  4. Shows a summary and flags any file with more than one visible body (a leftover tool body
+     would end up in the mesh).
+
+Problem found: Fusion's API can't import .f3z.
+  The first run exported only the ideal nut (.f3d). The five defect files are .f3z archives and
+  importToNewDocument failed on each with "InternalValidationError : bRet".
+Fix (chosen by the user from two options):
+  The script now also exports designs that are already open: a tab whose name matches a CAD file
+  (version suffix like " v1" ignored) is exported as it is and left open. The .f3z files are
+  opened by hand (File > Open > Open from my computer, which uploads them to the Fusion cloud
+  project) and the script is run again. The other option, re-saving each .f3z as .f3d by hand,
+  was not used.
+
+Checked:
+  - Fusion reported "Exported 6 of 6 files", one visible body each.
+  - The STLs were read back in Python: valid binary STL, coordinates in millimetres, the nut's
+    thickness along Y (Fusion's up axis) with the base at Y = 0, centred in X and Z. Ideal nut:
+    12.83 mm across corners, 11.11 mm across flats, 5.56 mm thick, 4064 triangles.
+  - Each defect mesh was compared with the ideal one by sampling points on both surfaces and
+    measuring how far each lies from the other. The ideal against itself gives 0.06 mm, the
+    noise level of this check.
+
+    Mesh            Triangles  Largest difference  Surface >0.1 mm away  Reading
+    ideal               4064   0.06 mm             0%                    reference
+    cracked             4124   0.07 mm             0%                    no measurable change
+    cut                 4378   1.26 mm             ~6%                   clear change
+    fold                4938   0.18 mm             0.2%                  one side 0.17 mm wider
+    missinghole         1732   2.48 mm             ~20%                  bore filled
+    missingthread       2020   0.62 mm             ~15%                  thread ridges removed
+
+Findings that affect later steps:
+  - The cracked mesh is geometrically almost the same as the ideal one; the crack is at most
+    0.07 mm deep or has no width. Raised with the user before rendering.
+  - The fold (0.18 mm) is small. At a 256x256 model input a 12.85 mm nut covers at most about
+    0.05 mm per pixel, so fine defects depend on cropping to the nut (open question for step 3).
+  - The thread is about 2300 triangles. Whether that looks smooth enough is checked in the first
+    renders; the script's REFINEMENT setting is the knob if not.
+  - Fusion put its "NewScript" demo (from clicking Create by mistake) and a .vscode debug config
+    into the script folder. Neither is committed (.vscode/ is git-ignored).
 
 ====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
