@@ -47,9 +47,11 @@ def nut_datamodule(root: Path, view: str, workers: int) -> Folder:
     if not defects:
         raise SystemExit(f"{cat / 'test'} has no defect folders besides good/")
     # Masks only if every defect type has them: anomalib pairs masks with images in sorted
-    # path order, so a partial set would attach masks to the wrong images.
-    mask_dirs = [cat / "ground_truth" / d for d in defects]
-    masks = mask_dirs if all(m.is_dir() for m in mask_dirs) else None
+    # path order, so a partial set would attach masks to the wrong images. Like the image
+    # folders, they are given relative to root: anomalib joins them to root itself, so a path
+    # that already starts with the data root would be doubled.
+    mask_dirs = [f"ground_truth/{d}" for d in defects]
+    masks = mask_dirs if all((cat / m).is_dir() for m in mask_dirs) else None
     return Folder(
         name=view,
         root=cat,
