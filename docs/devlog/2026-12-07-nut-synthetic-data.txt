@@ -16,12 +16,14 @@ How the pieces will connect:
   Fusion (Windows)             BlenderProc (WSL)                 Python training (WSL)
   +--------------------+      +---------------------------+     +----------------------------+
   | fusion_export_     | ---> | render_nut.py             | --> | train_anomaly.py --format  |
-  | meshes.py: 6 STLs  |      | top + side views, random  |     | folder, one model per view |
-  +--------------------+      | pose / light / zinc       |     +----------------------------+
+  | meshes.py: 6 STLs  |      | top + 2 side cameras,     |     | folder; top model + side   |
+  +--------------------+      | random pose/light/zinc,   |     | model                      |
+                              | depth-based defect masks  |     +----------------------------+
                               +---------------------------+                  |
                                                                              v
-                                                  verify_onnx.py (per view) + eval_two_view.py
-                                                  -> TensorRT engines -> C++ TrtClassifier x2
+                                                  verify_onnx.py (per view) + combined verdict
+                                                  over the 3 images -> TensorRT engines (2)
+                                                  -> C++ TrtClassifier x2
 
 Date        Step  Change                            One line
 ----------  ----  --------------------------------  ----------------------------------------------
@@ -31,6 +33,9 @@ Date        Step  Change                            One line
                                                     CAD files to STL; meshes checked against ideal
 2026-12-07  2     BlenderProc environment           BlenderProc + Blender 4.2.1 in WSL; test nut
                                                     render runs on the GPU (CUDA)
+2026-12-07  3     Render script and config          render_nut.py renders top + 2 side cameras
+                                                    with depth-based defect masks; previews
+                                                    reviewed with the user
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -167,9 +172,82 @@ Seen in the test images, to fix in step 3:
     decide whether "missing thread" is visible.
 
 ====================================================================================================
+STEP 3 - 2026-12-07 - Render script and config (ml/synthetic/render_nut.py, ml/configs/nut_synth_v0.1.yaml)
+====================================================================================================
+
+One command renders the whole synthetic dataset from the six meshes: every nut pose is seen by
+three cameras, and every defect image gets a pixel mask that also says whether the defect is
+visible from that camera at all.
+
+Decisions made with the user before writing it (ADR-0002):
+  D20 square 1024x1024 renders tight on the nut; D21 defect masks; D22 two side cameras 180
+  degrees apart (a single side camera saw only 2-3 of 6 flats, so far-side defects would be
+  labelled "defective" in images that show none); D23 side cameras tilted 25 degrees down;
+  D5/D6 revised: three cameras, one top model and one side model shared by both side cameras.
+
+How it works:
+  - Scene, once: the six meshes loaded (vertices welded so smooth shading works, mm -> m, Y-up ->
+    Z-up), a dark matte fixture plane, up to three area lights, and three fixed cameras aimed at
+    the nut's centre. The field of view is 17.5 mm square at 100 mm (nut ~85% of the frame).
+  - Per pose: the random generator is seeded with (split seed, pose id), so a pose renders the same
+    whatever ran before it. It draws yaw (0-360), offset (+-1 mm), zinc colour and roughness,
+    fixture grey and roughness, 1-3 lights (position, size, power) and ambient strength, then
+    renders the three cameras at 256 samples.
+  - Defect poses: depth is rendered twice more at 1 sample, with the defect nut and with the ideal
+    nut in the same pose. Pixels whose depth differs by more than 0.02 mm form the mask; under 20
+    pixels means hidden, and the image goes to hidden/ instead of test/.
+  - Output: top/ and side/ datasets (train/good, test/good, test/<defect>, ground_truth masks,
+    hidden/), labels.csv, meta/<pose>.json with every random value, render_info.json, and
+    contact sheets. Finished poses are skipped on a restart.
+
+Problems found in the previews and fixed:
+  1. Every defect mask covered the whole image (1,048,576 of 1,048,576 pixels). Tracing it showed
+     BlenderProc's normals output was empty in this scene (every pixel [0.5, 0.5, 0.5], a zero
+     vector), so normal "differences" were 90 degrees everywhere. Masks now use depth only.
+  2. Measuring depth differences showed surfaces common to both nuts match exactly (0.000 mm), so
+     the 0.06 mm tessellation noise from step 1 doesn't appear in renders. The threshold went from
+     0.1 to 0.02 mm, which finds the crack: a clean zigzag line, 1-2 px wide, up to 0.09 mm deep.
+     The planned 3x3 noise clean-up was removed because it would erase that line.
+  3. Side camera b was upside down. BlenderProc's rotation_from_forward_vec flipped it; a look-at
+     with world Z up now orients both side cameras.
+  4. Far too bright (fixture rendered light grey). Light power lowered from 0.2-0.8 W to
+     0.015-0.06 W, and Blender's film-style tone mapping replaced by "Standard" sRGB, closer to an
+     industrial camera.
+  5. Radial streaks on the flat top face of every nut (shading across long thin triangles).
+     Smooth-shading angle lowered from 30 to 10 degrees: streaks gone, threads still smooth.
+  6. About 3 hours for the full set. Timing showed the denoiser costs ~10 s per render call on CPU
+     or GPU, while 256 samples without it take ~10 s for three 1024x1024 images. The denoiser is
+     off: the leftover grain looks like sensor noise, and denoising could blur the crack. Depth
+     passes skip it too (10 s -> 0.7 s). Now ~15 s per pose, ~1.5 h in all. (Cycles' persistent
+     data was tried and made no difference, so it isn't used.)
+
+Preview results (2 poses per class, 42 images):
+  - Masks match the defects in the contact sheets: crack zigzag, cut slot, fold bulge, filled
+    bore, missing thread ridges.
+  - Which camera sees what, in these poses: crack only from one side camera (hidden from the top
+    and the other side); fold from the top and side b, hidden from side a; cut, missing hole and
+    missing thread from all three.
+  - Fixture brightness 26-92 of 255. Side views clip under 2%. 5 of 14 top views clip 10-34%,
+    where the flat zinc face mirrors a light straight into the camera.
+
+Decisions (user):
+  - Lighting: keep the random lights, glare included, so the model learns to cope with whatever
+    the station's lighting turns out to be. Diffuse dome lighting, capping glare and mixing the
+    two were the other options.
+  - Contact sheets reviewed and approved; full render started.
+
+Note: render_nut.py starts with "import blenderproc as bproc  # noqa: I001" because BlenderProc
+requires that line first and ruff's import sorting would otherwise move it.
+
+====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
 ====================================================================================================
 
 [ ] Domain gap: render-trained models must be tested on real station photos (ADR D17).
 [ ] Camera spec unknown: renders use a 1920x1080 placeholder until the station cameras are chosen.
-[ ] C++ pipeline runs one classifier; a nut needs two (top + side) with a combined verdict.
+[ ] C++ pipeline runs one classifier; a nut needs two models (top, side) over three camera images,
+    a fixed square crop per camera, and a combined verdict.
+[ ] Hardware: the station needs three cameras (top + two sides 180 degrees apart, 25 degrees down).
+[ ] Top-view glare: up to a third of the top image can clip on the flat zinc face. Revisit once
+    the station lighting is known.
+[ ] BlenderProc's normals output is empty in this scene (not needed now; depth masks work).

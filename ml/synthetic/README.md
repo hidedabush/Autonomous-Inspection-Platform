@@ -5,7 +5,7 @@ Turns the Fusion CAD of our nut into labelled training images. Why and what was 
 
 ```
 data/Nut_dataset/*.f3d|.f3z --(1) Fusion script--> data/Nut_dataset/meshes/*.stl
-                            --(2) BlenderProc----> data/aip_synth_v0.1/{top,side}/...   (step 3, coming)
+                            --(2) BlenderProc----> data/aip_synth_v0.1/{top,side}/...
 ```
 
 All of `data/` is git-ignored; the CAD, meshes and renders are kept in Google Drive (see `data/README.md`).
@@ -66,3 +66,39 @@ When it finishes, a message lists each mesh's size in mm. Check that:
   ideal one unless the defect removes material at the outside,
 - each file has **1 visible body**. "check bodies" means extra bodies, such as a leftover cutting
   tool, were exported too: hide them in that file and run the script again.
+
+## 2. Render the dataset (WSL)
+
+From the repo root (`aip/`), in the training environment:
+
+```bash
+# Quick look first: 2 poses per class into a scratch folder (~4 min)
+blenderproc run ml/synthetic/render_nut.py --config ml/configs/nut_synth_v0.1.yaml --limit 2 --out /tmp/nut_preview
+
+# Full set: 340 poses, 1,020 images (~1.5 h on an RTX 4060 laptop)
+blenderproc run ml/synthetic/render_nut.py --config ml/configs/nut_synth_v0.1.yaml > data/aip_synth_v0.1/render.log 2>&1
+```
+
+Every setting is in `ml/configs/nut_synth_v0.1.yaml`, with comments saying which value is a
+placeholder until the station exists. Each **pose** is one nut placed on the fixture with a
+random yaw, offset, zinc finish and lighting, and the three station cameras render it together:
+top, side `a` and side `b` (180° apart, tilted 25° down).
+
+**Defect masks:** for each defect pose the script also renders depth twice, once with the
+defect nut and once with the ideal nut in the same pose. Pixels whose depth differs by more than
+0.02 mm form the mask. If a camera sees fewer than 20 such pixels, the defect is hidden in that
+view and the image goes to `hidden/`, not `test/`, so it isn't scored as a visible defect.
+
+Output in `data/aip_synth_v0.1/`:
+
+| Path | Contents |
+| --- | --- |
+| `top/`, `side/` | One dataset per model (ADR-0002 D6): `train/good`, `test/good`, `test/<defect>`, `ground_truth/<defect>/*_mask.png`, `hidden/<defect>` and `hidden_masks/<defect>` |
+| `labels.csv` | Every image: pose id, split, class, view, camera, path, defect visible, mask pixels |
+| `meta/<pose>.json` | Each pose's random parameters, so any image can be reproduced |
+| `contact_top.png`, `contact_side.png` | First images of each class, masks outlined in red: check these first |
+| `render_info.json` | Config copy, Blender and BlenderProc versions, counts |
+
+File names share the pose id across cameras (`000240.png` top, `000240_a.png` and `000240_b.png`
+side), so the three images of one nut can be combined into one verdict. An interrupted run can
+be restarted with the same command: poses that already have `meta/<pose>.json` are skipped.

@@ -24,8 +24,8 @@ a model trained on another part or another camera learns little that transfers t
 | D2 | Task | Good vs defective (PASS/FAIL), not object detection |
 | D3 | Renderer | BlenderProc, run in WSL next to training |
 | D4 | Part | Metal nut, zinc-plated (silver) |
-| D5 | Cameras | Two views: top and side |
-| D6 | Models | One PatchCore model per view; a nut fails if either view fails |
+| D5 | Cameras | Three cameras: top, and two side cameras 180° apart (revised from top + one side, see D22) |
+| D6 | Models | One PatchCore model for the top view and one shared by both side cameras; a nut fails if any of its three images fails (revised from one model per view) |
 | D7 | Placement | Fixture holds the nut in a fixed spot with the same face up; it can rotate about its axis |
 | D8 | Background | Dark matte fixture |
 | D9 | Defect vs view | Every defect is rendered in both views; results decide which camera catches which defect |
@@ -39,15 +39,22 @@ a model trained on another part or another camera learns little that transfers t
 | D17 | Real photos | A later phase tests on, then trains with, real station photos |
 | D18 | Documentation | This ADR and `docs/devlog/2026-12-07-nut-synthetic-data.txt` are updated at each step |
 | D19 | Version control | One commit per finished step on `Nguyen-Edit`, pushed to origin |
+| D20 | Framing | Square 1024×1024 renders, tight on the nut (~85% of the frame); the station will crop a fixed square around the fixture spot |
+| D21 | Defect masks | Each defect image gets a pixel mask from rendering the same pose with the ideal nut and marking pixels whose geometry differs; an empty mask means the defect is hidden in that view |
+| D22 | Side coverage | A single side camera sees only 2–3 of the 6 flats, so far-side defects would be mislabelled; two side cameras 180° apart see every flat |
+| D23 | Side angle | Side cameras tilted about 25° down, so they see the flats and the top chamfer |
+| D24 | Crack defect | Kept as modelled although the mesh is within 0.07 mm of the ideal nut; the results show whether it is detectable |
 
 ## Consequences
 - The models match our part's geometry and our defect types before any hardware exists, and
   rendering produces as many labelled images as needed.
 - **Domain gap:** renders are not photos. A model trained only on renders may flag every real photo
   as a defect, so D17 is required before the results can be trusted on the station.
-- Two models per nut means two TensorRT engines and two inferences. With the default backbone that
-  is about 2 × 231 MB, heavy for a 4 GB Jetson; D16 measures whether resnet18 is good enough.
-- The C++ pipeline will need to run two `TrtClassifier` instances and combine their verdicts
-  (not done yet; follow-up).
+- Two models (top, side) but three inferences per nut, one per camera. With the default backbone
+  that is about 2 × 231 MB of engines, heavy for a 4 GB Jetson; D16 measures whether resnet18 is
+  good enough.
+- The C++ pipeline will need two `TrtClassifier` instances (top, side), a fixed square crop per
+  camera (D20), and a combined verdict over three images (not done yet; follow-up).
+- The hardware team needs three cameras instead of two (D5, D22).
 - The camera, crop and lighting in the renders are guesses until the station is built (D13) and
   must be updated to match it.
