@@ -1,18 +1,30 @@
-"""Train an anomaly-detection model on one MVTec AD category, evaluate it and export ONNX.
+"""Train the nut anomaly-detection model for one camera view, evaluate it and export ONNX.
+
+The station sees each nut with three cameras: top, side a and side b. There are two models: one
+for the top view and one shared by both side cameras (docs/adr/0002-synthetic-nut-data-from-cad.md,
+D5/D6). --view picks which one to train.
+
+Data layout (written by ml/synthetic/render_nut.py, see ml/synthetic/README.md):
+  <data-root>/<view>/train/good             good nuts, the only training data
+  <data-root>/<view>/test/good              good nuts for evaluation
+  <data-root>/<view>/test/<defect>          defects visible from this view
+  <data-root>/<view>/ground_truth/<defect>  pixel masks of those defects
+  <data-root>/<view>/hidden/...             defects this view can't see: not used here
 
 The exported model contains anomalib's pre- and post-processing, so its input is an RGB image
 scaled to 0-1 (NCHW float32) and its `pred_score` output is normalized so that 0.5 is the
 PASS/FAIL threshold. See ml/export/README.md for the next steps (verify, TensorRT).
 
-Example, from the repo root:
-  python ml/training/train_anomaly.py --data-root /path/to/mvtec_anomaly_detection --category bottle
+Examples, from the repo root:
+  python ml/training/train_anomaly.py --view top
+  python ml/training/train_anomaly.py --view side --backbone resnet18
 """
 
 import argparse
 import json
 from pathlib import Path
 
-from anomalib.data import MVTecAD
+from anomalib.data import Folder
 from anomalib.deploy import ExportType
 from anomalib.engine import Engine
 from anomalib.models import Padim, Patchcore
@@ -20,25 +32,48 @@ from anomalib.models import Padim, Patchcore
 # Models selectable with --model. Both learn only from defect-free ("good") images, so no
 # defect labels are needed:
 # - PatchCore stores features of normal image patches in a memory bank and scores a new image
-#   by how far its patches are from the closest stored ones. Best accuracy on MVTec, but the
-#   memory bank makes the model large (about 230 MB with the default backbone).
+#   by how far its patches are from the closest stored ones. The most accurate of the two, but
+#   the memory bank makes the model large (about 230 MB with the default backbone).
 # - PaDiM fits a Gaussian per patch position instead. Smaller and faster, usually less accurate.
 MODELS = {"patchcore": Patchcore, "padim": Padim}
+
+
+def nut_datamodule(root: Path, view: str, workers: int) -> Folder:
+    """anomalib's Folder datamodule over one view of the synthetic nut set."""
+    cat = root / view
+    defects = sorted(
+        d.name for d in (cat / "test").iterdir() if d.is_dir() and d.name != "good"
+    )
+    if not defects:
+        raise SystemExit(f"{cat / 'test'} has no defect folders besides good/")
+    # Masks only if every defect type has them: anomalib pairs masks with images in sorted
+    # path order, so a partial set would attach masks to the wrong images.
+    mask_dirs = [cat / "ground_truth" / d for d in defects]
+    masks = mask_dirs if all(m.is_dir() for m in mask_dirs) else None
+    return Folder(
+        name=view,
+        root=cat,
+        normal_dir="train/good",
+        normal_test_dir="test/good",
+        abnormal_dir=[f"test/{d}" for d in defects],
+        mask_dir=masks,
+        train_batch_size=32,
+        eval_batch_size=32,
+        num_workers=workers,
+    )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    # The MVTec root, i.e. the folder holding one sub-folder per category. Each category has
-    # train/good (training images) and test/<defect type> (evaluation images, "good" included).
     ap.add_argument(
         "--data-root",
         type=Path,
-        required=True,
-        help="Folder that contains bottle/, cable/, ...",
+        default=Path("data/aip_synth_v0.1"),
+        help="Synthetic nut dataset folder, the one holding top/ and side/",
     )
-    ap.add_argument("--category", default="bottle")
+    ap.add_argument("--view", choices=["top", "side"], required=True)
     ap.add_argument("--model", choices=sorted(MODELS), default="patchcore")
     # The backbone is the pretrained CNN that turns image patches into feature vectors.
     # PatchCore defaults to wide_resnet50_2; resnet18 is far smaller, which matters on a Jetson.
@@ -64,20 +99,13 @@ def main() -> None:
     # Only pass a backbone when one was given, so each model keeps its own default otherwise.
     model_kwargs = {"backbone": a.backbone} if a.backbone else {}
     model = MODELS[a.model](**model_kwargs)
+    datamodule = nut_datamodule(a.data_root, a.view, a.workers)
 
-    # anomalib's MVTec loader: train/good for training, test/* for evaluation (labels and
-    # ground-truth masks come from the folder names and the ground_truth/ folder).
-    datamodule = MVTecAD(
-        root=a.data_root,
-        category=a.category,
-        train_batch_size=32,
-        eval_batch_size=32,
-        num_workers=a.workers,
-    )
-
-    # Everything from this run lands in ml/runs/<model>/<category>/: Lightning checkpoints,
-    # the exported ONNX file and run_info.json. The runs/ folder is git-ignored.
-    run_dir = a.out / a.model / a.category
+    # Everything from this run lands in one git-ignored folder: Lightning checkpoints, the
+    # exported ONNX file and run_info.json, at
+    #   ml/runs/<model>-<backbone>/<dataset>/<view>   e.g. patchcore-resnet18/aip_synth_v0.1/top
+    dataset = a.data_root.name
+    run_dir = a.out / f"{a.model}-{a.backbone or 'default'}" / dataset / a.view
     engine = Engine(default_root_dir=run_dir)
     # For PatchCore, "fit" is a single pass over the good images that fills the memory bank;
     # there is no gradient training. anomalib also sets the PASS/FAIL threshold here.
@@ -100,8 +128,9 @@ def main() -> None:
 
     # Record what produced this model, for the experiment log in Drive.
     info = {
-        "dataset": "MVTec AD",
-        "category": a.category,
+        "dataset": dataset,
+        "data_root": str(a.data_root),
+        "view": a.view,
         "model": a.model,
         "backbone": a.backbone or "default",
         "input_size": list(size),

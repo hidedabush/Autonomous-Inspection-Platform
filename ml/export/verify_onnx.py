@@ -1,18 +1,26 @@
-"""Check an exported anomaly model with ONNX Runtime and, optionally, TensorRT.
+"""Check an exported nut model with ONNX Runtime and, optionally, TensorRT.
 
-Runs every image in <data-root>/<category>/test through the model and reports image-level AUROC
-and accuracy at the 0.5 threshold, plus the model's input/output spec for docs/interfaces.md.
+Runs every image in <data-root>/<view>/test of the synthetic nut set through the model and
+reports image-level AUROC, accuracy at the 0.5 threshold and the detection rate per defect type,
+plus the model's input/output spec for docs/interfaces.md.
 
   --tensorrt        also build a TensorRT engine next to the ONNX file and check its scores
                     match ONNX Runtime (desktop TensorRT 10; on a Jetson use trtexec instead)
   --save-ppm DIR    write a few test images as .ppm files for the C++ tool aip_trt_infer
+  --scores-csv F    write every scored image (path, class, score) to a CSV for
+                    ml/export/eval_views.py, which combines the three cameras of each nut
+  --include-hidden  also score <view>/hidden/* (defects this camera can't see). They go into the
+                    CSV for the combined verdict, never into the metrics.
 
 Example, from the repo root:
-  python ml/export/verify_onnx.py --onnx ml/runs/patchcore/bottle/weights/onnx/model.onnx \
-      --data-root /path/to/mvtec_anomaly_detection --category bottle --tensorrt
+  python ml/export/verify_onnx.py --view top \
+      --onnx ml/runs/patchcore-resnet18/aip_synth_v0.1/top/weights/onnx/model.onnx \
+      --tensorrt --include-hidden \
+      --scores-csv ml/runs/patchcore-resnet18/aip_synth_v0.1/top/scores.csv
 """
 
 import argparse
+import csv
 import time
 from pathlib import Path
 
@@ -25,8 +33,7 @@ THRESHOLD = 0.5  # anomalib's post-processor normalizes pred_score so that 0.5 s
 
 def load_image(path: Path, height: int, width: int) -> np.ndarray:
     """RGB, resized with area averaging, scaled to 0-1, NCHW float32. Matches aip::to_model_input."""
-    # OpenCV loads images as BGR; the model was trained on RGB. IMREAD_COLOR also turns the
-    # grayscale MVTec categories (grid, screw, zipper) into 3 channels.
+    # OpenCV loads images as BGR; the model was trained on RGB.
     rgb = cv2.cvtColor(cv2.imread(str(path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
     # INTER_AREA averages every source pixel under each output pixel. It must stay the same
     # method as the C++ preprocessing, or Python and C++ scores can't be compared.
@@ -36,10 +43,12 @@ def load_image(path: Path, height: int, width: int) -> np.ndarray:
     return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
 
 
-def test_images(root: Path, category: str) -> list[tuple[Path, int]]:
-    """Every test image with its label: 0 = good, 1 = defective (any other folder name)."""
+def test_images(root: Path, view: str, sub: str = "test") -> list[tuple[Path, int]]:
+    """Every image in <view>/<sub>/<class>/ with its label: 0 = good, 1 = defective."""
     items = []
-    for folder in sorted((root / category / "test").iterdir()):
+    for folder in sorted((root / view / sub).iterdir()):
+        if not folder.is_dir():
+            continue
         label = 0 if folder.name == "good" else 1
         items += [(p, label) for p in sorted(folder.glob("*.png"))]
     return items
@@ -67,6 +76,18 @@ def report(name: str, scores: np.ndarray, labels: np.ndarray, ms: list[float]) -
         f"{name:13s} AUROC {auroc(scores, labels):.4f} | accuracy@0.5 {acc:.4f} | "
         f"median latency {np.median(ms):.2f} ms"
     )
+
+
+def per_class(classes: list[str], scores: np.ndarray) -> None:
+    """Share of each class judged FAIL: the detection rate for defects, false alarms for good."""
+    for cls in sorted(set(classes), key=lambda c: (c != "good", c)):
+        s = scores[np.array(classes) == cls]
+        fail = float((s >= THRESHOLD).mean())
+        what = "false alarms" if cls == "good" else "detected"
+        print(
+            f"  {cls:14s} n={len(s):3d}  {what} {fail:6.1%}  "
+            f"score median {np.median(s):.3f} (min {s.min():.3f}, max {s.max():.3f})"
+        )
 
 
 class TrtRunner:
@@ -144,8 +165,8 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--onnx", type=Path, required=True)
-    ap.add_argument("--data-root", type=Path, required=True)
-    ap.add_argument("--category", default="bottle")
+    ap.add_argument("--data-root", type=Path, default=Path("data/aip_synth_v0.1"))
+    ap.add_argument("--view", choices=["top", "side"], required=True)
     ap.add_argument("--tensorrt", action="store_true")
     ap.add_argument(
         "--fp32",
@@ -153,6 +174,8 @@ def main() -> None:
         help="Build the TensorRT engine in FP32 instead of FP16",
     )
     ap.add_argument("--save-ppm", type=Path)
+    ap.add_argument("--scores-csv", type=Path)
+    ap.add_argument("--include-hidden", action="store_true")
     a = ap.parse_args()
 
     # ONNX Runtime on the CPU is the reference: it runs the exported graph as written, so any
@@ -166,21 +189,49 @@ def main() -> None:
     _, _, height, width = inp.shape
 
     # Load and preprocess all images once, so the timings below measure inference only.
-    items = test_images(a.data_root, a.category)
+    items = test_images(a.data_root, a.view)
     labels = np.array([label for _, label in items])
+    classes = [p.parent.name for p, _ in items]
     images = [load_image(p, height, width) for p, _ in items]
+
+    def run_ort(x: np.ndarray) -> float:
+        # Ask only for pred_score; the anomaly map and mask outputs aren't needed here.
+        return float(session.run(["pred_score"], {inp.name: x})[0].reshape(-1)[0])
 
     ort_scores, ort_ms = [], []
     for x in images:
         t0 = time.perf_counter()
-        # Ask only for pred_score; the anomaly map and mask outputs aren't needed here.
-        ort_scores.append(
-            float(session.run(["pred_score"], {inp.name: x})[0].reshape(-1)[0])
-        )
+        ort_scores.append(run_ort(x))
         ort_ms.append((time.perf_counter() - t0) * 1000)
     ort_scores = np.array(ort_scores)
     print(f"{len(items)} test images ({labels.sum()} defective)")
     report("ONNX Runtime", ort_scores, labels, ort_ms)
+    per_class(classes, ort_scores)
+
+    if a.scores_csv:
+        # One row per image, path relative to the data root so it matches the synthetic set's
+        # labels.csv. Hidden defects (the camera can't see them) are scored for the combined
+        # verdict over all cameras but kept out of every metric above.
+        rows = [
+            (p, cls, "test", s) for (p, _), cls, s in zip(items, classes, ort_scores)
+        ]
+        hidden_dir = a.data_root / a.view / "hidden"
+        if a.include_hidden and hidden_dir.is_dir():
+            hidden = test_images(a.data_root, a.view, sub="hidden")
+            rows += [
+                (p, p.parent.name, "hidden", run_ort(load_image(p, height, width)))
+                for p, _ in hidden
+            ]
+            print(f"{len(hidden)} hidden defect images scored for the CSV only")
+        a.scores_csv.parent.mkdir(parents=True, exist_ok=True)
+        with open(a.scores_csv, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["path", "class", "subset", "score"])
+            for p, cls, subset, s in rows:
+                w.writerow(
+                    [p.relative_to(a.data_root).as_posix(), cls, subset, f"{s:.6f}"]
+                )
+        print(f"scores written to {a.scores_csv}")
 
     if a.tensorrt:
         # The engine is saved next to the ONNX file, e.g. model.fp16.engine.
@@ -194,6 +245,7 @@ def main() -> None:
             trt_ms.append((time.perf_counter() - t0) * 1000)
         trt_scores = np.array(trt_scores)
         report("TensorRT", trt_scores, labels, trt_ms)
+        per_class(classes, trt_scores)
         # The checks that matter: how far the scores drifted, and whether any image changed
         # between PASS and FAIL because of it.
         flips = int(((trt_scores >= THRESHOLD) != (ort_scores >= THRESHOLD)).sum())

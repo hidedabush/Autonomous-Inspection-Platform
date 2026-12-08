@@ -44,6 +44,7 @@ a model trained on another part or another camera learns little that transfers t
 | D22 | Side coverage | A single side camera sees only 2–3 of the 6 flats, so far-side defects would be mislabelled; two side cameras 180° apart see every flat |
 | D23 | Side angle | Side cameras tilted about 25° down, so they see the flats and the top chamfer |
 | D24 | Crack defect | Kept as modelled although the mesh is within 0.07 mm of the ideal nut; the results show whether it is detectable |
+| D25 | Nuts only | All non-nut training is removed: the MVTec code paths in `train_anomaly.py` and `verify_onnx.py`, the trained bottle model and its test images, and the local MVTec datasets. The planned bottle regression check is dropped. The MVTec version of the scripts stays in git history (9a009df). |
 
 ## Consequences
 - The models match our part's geometry and our defect types before any hardware exists, and

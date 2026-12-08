@@ -36,6 +36,9 @@ Date        Step  Change                            One line
 2026-12-07  3     Render script and config          render_nut.py renders top + 2 side cameras
                                                     with depth-based defect masks; previews
                                                     reviewed with the user
+2026-12-07  4     Nut-only training and evaluation  train/verify take --view top|side on the nut
+                                                    set; per-defect rates, score CSVs, combined
+                                                    3-camera verdict; all MVTec/bottle removed
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -238,6 +241,51 @@ Decisions (user):
 
 Note: render_nut.py starts with "import blenderproc as bproc  # noqa: I001" because BlenderProc
 requires that line first and ruff's import sorting would otherwise move it.
+
+====================================================================================================
+STEP 4 - 2026-12-07 - Nut-only training and evaluation code
+====================================================================================================
+
+Training and checking now work on the synthetic nut set only, one model per --view (top, side),
+and a new script turns the three camera images of each nut into the station's verdict.
+
+Decision (user, mid-step): train only the nut; remove every other material (ADR-0002 D25).
+  Removed: the MVTec code paths in train_anomaly.py and verify_onnx.py; the trained bottle model
+  ml/runs/patchcore/bottle (628 MB) and its test images ml/runs/ppm (both git-ignored, deleted
+  for good); the local MVTec datasets in Downloads (mvtec_anomaly_detection 5.0 GB, bottle,
+  metal_nut, hazelnut). The planned bottle regression check was dropped with them. The MVTec
+  versions of the scripts remain in git history (9a009df). data/README.md keeps the MVTec row,
+  marked "not used", because the team's copy in Drive still exists; the Jira backlog CSV and the
+  license note still mention MVTec and were left as they are.
+
+What changed:
+  ml/training/train_anomaly.py
+    --view top|side (replaces --category); --data-root defaults to data/aip_synth_v0.1. Uses
+    anomalib's Folder datamodule: train/good for training; test/good and every other test/
+    folder for evaluation; masks from ground_truth/<defect> when every defect type has them
+    (anomalib pairs masks to images by sorted path and checks that the image name appears in the
+    mask name, which the render naming satisfies). hidden/ is never read. Run folder:
+    ml/runs/<model>-<backbone>/<dataset>/<view>, e.g. patchcore-resnet18/aip_synth_v0.1/top.
+  ml/export/verify_onnx.py
+    --view top|side; prints the FAIL rate per class (detection rate for defects, false alarms for
+    good); --scores-csv writes path, class, subset, score for every image; --include-hidden also
+    scores hidden/ images for that CSV, never for the metrics.
+  ml/export/eval_views.py (new; the plan's eval_two_view.py, renamed now that there are three
+  cameras)
+    Joins labels.csv with the top and side score CSVs. Reports per-camera detection rates
+    (visible defects only), the per-nut verdict (FAIL if any of the three images scores >= 0.5),
+    how many defective nuts no camera can see, and nut-level accuracy.
+  ml/export/README.md, ml/README.md, data/README.md: nut-only commands and plan.
+
+Checked (smoke test on the 2-poses-per-class preview, not the real set):
+  Trained resnet18 top and side models, verified both with score CSVs including hidden images,
+  and combined them: the whole chain runs and writes run_info.json, scores.csv and combined.json.
+  The numbers themselves mean nothing with 2 training images. ruff format and ruff check pass.
+  The "axes_input_to_attribute" RuntimeError printed during export is the known opset-14
+  down-conversion failure from the 2026-11-09 log; the model is exported at opset 18 as before.
+
+Seen during the smoke test, to watch in step 5: the model input is 256x256, so a 1024x1024
+render is shrunk 4x. The crack, 1-2 px wide at 1024, becomes under 1 px.
 
 ====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
