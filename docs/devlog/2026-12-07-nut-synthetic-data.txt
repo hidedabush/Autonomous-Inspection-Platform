@@ -42,6 +42,9 @@ Date        Step  Change                            One line
 2026-12-07  5     Render and train the full set     1,020 renders; top + side models for both
                                                     backbones; resnet18 judges 88.6% of nuts
                                                     right, the top camera is the weak view
+2026-12-08  6     Plan v0.2 and a fair test         Causes of the good-nut false alarms found;
+                                                    ADR D26-D33: ring lights, 4 data splits,
+                                                    locked fresh + stress tests, pass mark
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -361,6 +364,48 @@ run_info.json, scores.csv, ONNX + FP16 engine) and combined.json per backbone.
 
 Visual review: a private results page shows each camera's example images with heat maps and the
 tables above, for choosing camera angles later.
+
+====================================================================================================
+STEP 6 - 2026-12-08 - Plan for v0.2: fewer false alarms and an independent test
+====================================================================================================
+
+Before real photos, the synthetic result has to be trustworthy: v0.1 wrongly fails 37.5% of good
+nuts, and its test was not independent of the threshold. This step records why and what v0.2
+changes. Docs only.
+
+Causes found:
+  1. Threshold tuned on the test pool. train_anomaly.py uses anomalib's Folder datamodule with its
+     default validation split, which is carved out of the test images. anomalib fits the score
+     normalisation and the 0.5 PASS/FAIL threshold on that validation part, so the threshold was
+     picked from the same pool it was graded on, and from only ~20 good images per view.
+  2. Random lights. 5 of 14 preview top views clipped 10-34% of the image where the flat zinc face
+     mirrored a light. Glare that varies this much changes a good image more than a defect does,
+     which fits the top view's AUROC of ~0.85 against the side views' 0.998.
+  3. 200 good training images per view are few for that much lighting variety.
+
+Decisions (user), ADR-0002 D26-D33:
+  - Misses and false alarms matter equally. Pass mark per nut: >=95% caught and <=5% good
+    failed on the locked fresh test; >=90% and <=10% on the locked stress test.
+  - Four splits with their own seeds: train 800 good; calibration 100 good + 20 per defect, used
+    for the threshold and every tuning choice; test_fresh 100 good + 30 per defect and
+    test_stress 60 good + 20 per defect, locked until the end and graded once.
+  - test_stress renders conditions never trained on: ring brightness, light colour, small camera
+    misplacement, defocus, sensor noise, zinc and fixture shade outside the training range.
+  - Lighting: one diffused ring light around each camera lens, fixed, small brightness variation.
+    Camera angles unchanged so the comparison with v0.1 stays clean.
+  - resnet18 only; wide_resnet50_2 only if resnet18 misses the pass mark. "Perfect the model in
+    Python, then CUDA" vs "CUDA first": the export path (ONNX -> TensorRT -> C++ TrtClassifier)
+    already is the CUDA runtime, so each candidate model is graded through TensorRT FP16 while
+    tuning, and no network code is written in CUDA by hand.
+  - Render budget ~4 h (~1,400 poses).
+
+Order of the next steps:
+  7 render config v0.2 + ring lights + splits + stress (previews reviewed with the user)
+  8 train/verify/eval read the splits; threshold fitted on calibration only
+  9 full render and resnet18 baseline, graded on calibration
+  10 one change at a time on calibration (input 384, coreset size, background mask, then
+     wide_resnet50_2), the user picks what to keep
+  11 locked fresh and stress tests, graded once against the pass mark
 
 ====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
