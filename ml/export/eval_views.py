@@ -10,11 +10,15 @@ images scores 0.5 or more (D6). This script joins the scores written by
   - per nut: the combined verdict, which is what the station would do;
   - how many defective nuts no camera can see at all (no model can catch those).
 
+--split picks which split's nuts to judge (calibration by default). --engine picks the scores:
+TensorRT (default, what the station runs; needs verify_onnx.py --tensorrt) or ONNX Runtime. The score CSVs must come
+from verify_onnx.py run on that same split; a locked split's CSVs exist only after its --final run.
+
 Example, from the repo root:
-  python ml/export/eval_views.py --labels data/aip_synth_v0.1/labels.csv \
-      --scores ml/runs/patchcore-resnet18/aip_synth_v0.1/top/scores.csv \
-               ml/runs/patchcore-resnet18/aip_synth_v0.1/side/scores.csv \
-      --out-json ml/runs/patchcore-resnet18/aip_synth_v0.1/combined.json
+  python ml/export/eval_views.py --labels data/aip_synth_v0.2/labels.csv --split calibration \
+      --scores ml/runs/patchcore-resnet18/aip_synth_v0.2/top/scores_calibration.csv \
+               ml/runs/patchcore-resnet18/aip_synth_v0.2/side/scores_calibration.csv \
+      --out-json ml/runs/patchcore-resnet18/aip_synth_v0.2/combined_calibration.json
 """
 
 import argparse
@@ -27,12 +31,16 @@ THRESHOLD = 0.5  # same PASS/FAIL line as verify_onnx.py and the C++ classifier
 CAMERAS = ("top", "a", "b")
 
 
-def load_scores(paths: list[Path]) -> dict[str, float]:
+def load_scores(paths: list[Path], column: str) -> dict[str, float]:
     scores = {}
     for p in paths:
         with open(p, newline="") as fh:
             for row in csv.DictReader(fh):
-                scores[row["path"]] = float(row["score"])
+                if column not in row:
+                    raise SystemExit(
+                        f"{p} has no '{column}' column: run verify_onnx.py with --tensorrt"
+                    )
+                scores[row["path"]] = float(row[column])
     return scores
 
 
@@ -44,19 +52,33 @@ def main() -> None:
     ap.add_argument(
         "--scores", type=Path, nargs="+", required=True, help="Top and side CSVs"
     )
+    ap.add_argument(
+        "--split",
+        choices=["calibration", "test_fresh", "test_stress"],
+        default="calibration",
+    )
+    ap.add_argument(
+        "--engine",
+        choices=["onnx", "tensorrt"],
+        default="tensorrt",
+        help="Which runtime's scores to judge: TensorRT FP16 is what the station runs (D31)",
+    )
     ap.add_argument("--out-json", type=Path)
     a = ap.parse_args()
 
-    scores = load_scores(a.scores)
+    scores = load_scores(a.scores, "trt_score" if a.engine == "tensorrt" else "score")
     with open(a.labels, newline="") as fh:
-        rows = [r for r in csv.DictReader(fh) if r["split"] == "test"]
+        rows = [r for r in csv.DictReader(fh) if r["split"] == a.split]
+    if not rows:
+        raise SystemExit(f"labels.csv has no {a.split} images")
 
-    # Every test nut must have all three images scored, or the combined verdict is meaningless.
+    # Every nut must have all three images scored, or the combined verdict is meaningless.
     missing = [r["path"] for r in rows if r["path"] not in scores]
     if missing:
         raise SystemExit(
-            f"{len(missing)} test images have no score, e.g. {missing[0]}. Run verify_onnx.py "
-            "with --scores-csv and --include-hidden for both top and side."
+            f"{len(missing)} {a.split} images have no score, e.g. {missing[0]}. Run "
+            f"verify_onnx.py --split {a.split} with --scores-csv and --include-hidden for both "
+            "top and side."
         )
 
     nuts: dict[int, dict] = defaultdict(lambda: {"images": {}})
@@ -69,7 +91,8 @@ def main() -> None:
             "visible": r["defect_visible"] != "False",
         }
 
-    result = {"per_camera": {}, "per_nut": {}}
+    print(f"Split: {a.split}, {len(nuts)} nuts, {a.engine} scores\n")
+    result = {"split": a.split, "engine": a.engine, "per_camera": {}, "per_nut": {}}
     classes = sorted(
         {n["class"] for n in nuts.values()}, key=lambda c: (c != "good", c)
     )

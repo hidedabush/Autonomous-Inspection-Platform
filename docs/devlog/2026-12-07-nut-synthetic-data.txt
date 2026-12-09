@@ -48,6 +48,9 @@ Date        Step  Change                            One line
 2026-12-08  7     Render v0.2: lights and splits    Ring light per camera + low-angle ring, 4
                                                     splits, stress conditions; no image clips in
                                                     the previews (v0.1: up to 34%)
+2026-12-08  8     Fair threshold, locked tests      Threshold fitted on calibration only; locked
+                                                    splits need --final and are logged; per-nut
+                                                    verdict from TensorRT scores
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -465,6 +468,44 @@ Checked (final preview: calibration and test_stress, 2 poses per class, 72 image
     10-34%).
   - Masks still match the defects in the contact sheets; the crack is visible on a lit flat.
   - Stress images stay in frame and show the tint, blur and noise.
+  - ruff format / ruff check pass.
+
+====================================================================================================
+STEP 8 - 2026-12-08 - Fair threshold and locked tests (train_anomaly, verify_onnx, eval_views)
+====================================================================================================
+
+The scripts now keep the threshold away from the test images and make it hard to look at the
+locked tests by accident.
+
+Found: anomalib 2.7's Folder datamodule defaults to val_split_mode "from_test" with ratio 0.5. In
+v0.1 half of the test images fitted the threshold and score scaling, and verify_onnx.py then
+graded all of them, that half included.
+
+What changed:
+  ml/training/train_anomaly.py
+    Trains on train/good; evaluation and validation are both the calibration split
+    (val_split_mode "same_as_test"), so the threshold comes from calibration only. Masks from
+    ground_truth/calibration/<defect>. Default data root data/aip_synth_v0.2. run_info.json
+    records threshold_fitted_on and metrics_split ("calibration").
+  ml/export/verify_onnx.py
+    --split calibration|test_fresh|test_stress (default calibration). The two test splits
+    refuse to run without --final, and each --final run is appended to
+    <data-root>/locked_access.log (time, split, view, model) before any score is printed. With
+    --tensorrt the score CSV gets a trt_score column (hidden images too). Subset column is now
+    "visible" or "hidden".
+  ml/export/eval_views.py
+    --split picks the nuts to judge; --engine tensorrt (default) or onnx picks the score column,
+    so the per-nut verdict is the TensorRT FP16 one the station would give (D31).
+  ml/export/README.md: v0.2 commands, splits, and the one-time final grading (section 3).
+
+Checked (smoke test on a 2-poses-per-class render, rendered next to the full v0.2 run; the
+numbers mean nothing with 2 training images):
+  - Top and side models train; run_info.json says threshold_fitted_on: calibration.
+  - verify_onnx on calibration with --tensorrt --include-hidden: CSV has score and trt_score;
+    TensorRT vs ONNX Runtime max diff 0.015-0.018, 0 verdict flips.
+  - verify_onnx --split test_stress without --final stops with the "locked" message; with
+    --final it runs and locked_access.log gets one line per view.
+  - eval_views on calibration and test_stress with TensorRT scores writes combined_<split>.json.
   - ruff format / ruff check pass.
 
 ====================================================================================================

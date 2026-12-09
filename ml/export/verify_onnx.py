@@ -1,9 +1,14 @@
 """Check an exported nut model with ONNX Runtime and, optionally, TensorRT.
 
-Runs every image in <data-root>/<view>/test of the synthetic nut set through the model and
-reports image-level AUROC, accuracy at the 0.5 threshold and the detection rate per defect type,
-plus the model's input/output spec for docs/interfaces.md.
+Runs every image of one split, <data-root>/<view>/<split>/, of the synthetic nut set through the
+model and reports image-level AUROC, accuracy at the 0.5 threshold and the detection rate per
+defect type, plus the model's input/output spec for docs/interfaces.md. It never fits anything.
 
+  --split S         calibration (default), test_fresh or test_stress
+  --final           required for test_fresh and test_stress, the locked tests (ADR-0002 D28):
+                    they are graded once, on the chosen model, at the very end. Every locked run
+                    is appended to <data-root>/locked_access.log, so the record shows whether a
+                    model was changed after its locked results were seen.
   --tensorrt        also build a TensorRT engine next to the ONNX file and check its scores
                     match ONNX Runtime (desktop TensorRT 10; on a Jetson use trtexec instead)
   --save-ppm DIR    write a few test images as .ppm files for the C++ tool aip_trt_infer
@@ -14,13 +19,14 @@ plus the model's input/output spec for docs/interfaces.md.
 
 Example, from the repo root:
   python ml/export/verify_onnx.py --view top \
-      --onnx ml/runs/patchcore-resnet18/aip_synth_v0.1/top/weights/onnx/model.onnx \
+      --onnx ml/runs/patchcore-resnet18/aip_synth_v0.2/top/weights/onnx/model.onnx \
       --tensorrt --include-hidden \
-      --scores-csv ml/runs/patchcore-resnet18/aip_synth_v0.1/top/scores.csv
+      --scores-csv ml/runs/patchcore-resnet18/aip_synth_v0.2/top/scores_calibration.csv
 """
 
 import argparse
 import csv
+import datetime
 import time
 from pathlib import Path
 
@@ -29,6 +35,8 @@ import numpy as np
 import onnxruntime as ort
 
 THRESHOLD = 0.5  # anomalib's post-processor normalizes pred_score so that 0.5 separates PASS/FAIL
+SPLITS = ("calibration", "test_fresh", "test_stress")
+LOCKED = ("test_fresh", "test_stress")
 
 
 def load_image(path: Path, height: int, width: int) -> np.ndarray:
@@ -43,10 +51,10 @@ def load_image(path: Path, height: int, width: int) -> np.ndarray:
     return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
 
 
-def test_images(root: Path, view: str, sub: str = "test") -> list[tuple[Path, int]]:
-    """Every image in <view>/<sub>/<class>/ with its label: 0 = good, 1 = defective."""
+def split_images(split_dir: Path) -> list[tuple[Path, int]]:
+    """Every image in <split_dir>/<class>/ with its label: 0 = good, 1 = defective."""
     items = []
-    for folder in sorted((root / view / sub).iterdir()):
+    for folder in sorted(split_dir.iterdir()):
         if not folder.is_dir():
             continue
         label = 0 if folder.name == "good" else 1
@@ -165,8 +173,14 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--onnx", type=Path, required=True)
-    ap.add_argument("--data-root", type=Path, default=Path("data/aip_synth_v0.1"))
+    ap.add_argument("--data-root", type=Path, default=Path("data/aip_synth_v0.2"))
     ap.add_argument("--view", choices=["top", "side"], required=True)
+    ap.add_argument("--split", choices=SPLITS, default="calibration")
+    ap.add_argument(
+        "--final",
+        action="store_true",
+        help="Allow grading a locked test split (test_fresh, test_stress)",
+    )
     ap.add_argument("--tensorrt", action="store_true")
     ap.add_argument(
         "--fp32",
@@ -177,6 +191,17 @@ def main() -> None:
     ap.add_argument("--scores-csv", type=Path)
     ap.add_argument("--include-hidden", action="store_true")
     a = ap.parse_args()
+
+    if a.split in LOCKED:
+        if not a.final:
+            raise SystemExit(
+                f"{a.split} is a locked test split (ADR-0002 D28): grade it once, on the chosen "
+                "model, at the end. Pass --final to do that. Tune on --split calibration."
+            )
+        # Leave a record of every look at a locked split, before any score is seen.
+        with open(a.data_root / "locked_access.log", "a") as fh:
+            stamp = datetime.datetime.now().isoformat(timespec="seconds")
+            fh.write(f"{stamp}\t{a.split}\t{a.view}\t{a.onnx}\n")
 
     # ONNX Runtime on the CPU is the reference: it runs the exported graph as written, so any
     # difference TensorRT shows comes from TensorRT (FP16, fused kernels), not from the export.
@@ -189,7 +214,7 @@ def main() -> None:
     _, _, height, width = inp.shape
 
     # Load and preprocess all images once, so the timings below measure inference only.
-    items = test_images(a.data_root, a.view)
+    items = split_images(a.data_root / a.view / a.split)
     labels = np.array([label for _, label in items])
     classes = [p.parent.name for p, _ in items]
     images = [load_image(p, height, width) for p, _ in items]
@@ -204,34 +229,9 @@ def main() -> None:
         ort_scores.append(run_ort(x))
         ort_ms.append((time.perf_counter() - t0) * 1000)
     ort_scores = np.array(ort_scores)
-    print(f"{len(items)} test images ({labels.sum()} defective)")
+    print(f"{a.split}: {len(items)} images ({labels.sum()} defective)")
     report("ONNX Runtime", ort_scores, labels, ort_ms)
     per_class(classes, ort_scores)
-
-    if a.scores_csv:
-        # One row per image, path relative to the data root so it matches the synthetic set's
-        # labels.csv. Hidden defects (the camera can't see them) are scored for the combined
-        # verdict over all cameras but kept out of every metric above.
-        rows = [
-            (p, cls, "test", s) for (p, _), cls, s in zip(items, classes, ort_scores)
-        ]
-        hidden_dir = a.data_root / a.view / "hidden"
-        if a.include_hidden and hidden_dir.is_dir():
-            hidden = test_images(a.data_root, a.view, sub="hidden")
-            rows += [
-                (p, p.parent.name, "hidden", run_ort(load_image(p, height, width)))
-                for p, _ in hidden
-            ]
-            print(f"{len(hidden)} hidden defect images scored for the CSV only")
-        a.scores_csv.parent.mkdir(parents=True, exist_ok=True)
-        with open(a.scores_csv, "w", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["path", "class", "subset", "score"])
-            for p, cls, subset, s in rows:
-                w.writerow(
-                    [p.relative_to(a.data_root).as_posix(), cls, subset, f"{s:.6f}"]
-                )
-        print(f"scores written to {a.scores_csv}")
 
     if a.tensorrt:
         # The engine is saved next to the ONNX file, e.g. model.fp16.engine.
@@ -253,6 +253,46 @@ def main() -> None:
             f"TensorRT vs ONNX Runtime: max score diff {np.abs(trt_scores - ort_scores).max():.4f}, "
             f"{flips} verdict(s) differ | engine: {engine_path}"
         )
+
+    if a.scores_csv:
+        # One row per image, path relative to the data root so it matches the synthetic set's
+        # labels.csv. Hidden defects (the camera can't see them) are scored for the combined
+        # verdict over all cameras but kept out of every metric above. With --tensorrt the CSV
+        # also holds the TensorRT score, the one the station would act on.
+        paths = [p for p, _ in items]
+        subsets = ["visible"] * len(items)
+        csv_classes = list(classes)
+        csv_ort, csv_trt = list(ort_scores), list(trt_scores) if a.tensorrt else []
+        hidden_dir = a.data_root / a.view / "hidden" / a.split
+        if a.include_hidden and hidden_dir.is_dir():
+            hidden = split_images(hidden_dir)
+            for p, _ in hidden:
+                x = load_image(p, height, width)
+                paths.append(p)
+                subsets.append("hidden")
+                csv_classes.append(p.parent.name)
+                csv_ort.append(run_ort(x))
+                if a.tensorrt:
+                    csv_trt.append(runner(x))
+            print(f"{len(hidden)} hidden defect images scored for the CSV only")
+        a.scores_csv.parent.mkdir(parents=True, exist_ok=True)
+        with open(a.scores_csv, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(
+                ["path", "class", "subset", "score"]
+                + (["trt_score"] if a.tensorrt else [])
+            )
+            for i, p in enumerate(paths):
+                row = [
+                    p.relative_to(a.data_root).as_posix(),
+                    csv_classes[i],
+                    subsets[i],
+                    f"{csv_ort[i]:.6f}",
+                ]
+                if a.tensorrt:
+                    row.append(f"{csv_trt[i]:.6f}")
+                w.writerow(row)
+        print(f"scores written to {a.scores_csv}")
 
     if a.save_ppm:
         # Two good and two defective images, saved at full size as binary PPM (P6). The C++

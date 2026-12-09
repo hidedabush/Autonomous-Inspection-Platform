@@ -5,11 +5,17 @@ for the top view and one shared by both side cameras (docs/adr/0002-synthetic-nu
 D5/D6). --view picks which one to train.
 
 Data layout (written by ml/synthetic/render_nut.py, see ml/synthetic/README.md):
-  <data-root>/<view>/train/good             good nuts, the only training data
-  <data-root>/<view>/test/good              good nuts for evaluation
-  <data-root>/<view>/test/<defect>          defects visible from this view
-  <data-root>/<view>/ground_truth/<defect>  pixel masks of those defects
-  <data-root>/<view>/hidden/...             defects this view can't see: not used here
+  <data-root>/<view>/train/good                     good nuts, the only training data
+  <data-root>/<view>/calibration/good, /<defect>    sets the PASS/FAIL threshold (see below)
+  <data-root>/<view>/ground_truth/calibration/<defect>   pixel masks of those defects
+  <data-root>/<view>/test_fresh/..., test_stress/...     LOCKED tests: never read here
+  <data-root>/<view>/hidden/...                     defects this view can't see: not used here
+
+The PASS/FAIL threshold and the score scaling are fitted on the calibration split only
+(ADR-0002 D28). anomalib's default would carve its validation set out of the test images, so
+the threshold would be tuned on the images it is then graded on; here validation and test are
+both the calibration split, and the locked tests stay unseen until ml/export/verify_onnx.py
+grades them at the end. The metrics this script prints are therefore calibration metrics.
 
 The exported model contains anomalib's pre- and post-processing, so its input is an RGB image
 scaled to 0-1 (NCHW float32) and its `pred_score` output is normalized so that 0.5 is the
@@ -38,27 +44,35 @@ from anomalib.models import Padim, Patchcore
 MODELS = {"patchcore": Patchcore, "padim": Padim}
 
 
+CALIBRATION = "calibration"
+
+
 def nut_datamodule(root: Path, view: str, workers: int) -> Folder:
-    """anomalib's Folder datamodule over one view of the synthetic nut set."""
+    """anomalib's Folder datamodule over one view of the synthetic nut set: trains on
+    train/good, fits the threshold on the calibration split and evaluates on it too."""
     cat = root / view
-    defects = sorted(
-        d.name for d in (cat / "test").iterdir() if d.is_dir() and d.name != "good"
-    )
+    calib = cat / CALIBRATION
+    if not calib.is_dir():
+        raise SystemExit(f"{calib} not found: render a v0.2-style dataset with splits")
+    defects = sorted(d.name for d in calib.iterdir() if d.is_dir() and d.name != "good")
     if not defects:
-        raise SystemExit(f"{cat / 'test'} has no defect folders besides good/")
+        raise SystemExit(f"{calib} has no defect folders besides good/")
     # Masks only if every defect type has them: anomalib pairs masks with images in sorted
     # path order, so a partial set would attach masks to the wrong images. Like the image
     # folders, they are given relative to root: anomalib joins them to root itself, so a path
     # that already starts with the data root would be doubled.
-    mask_dirs = [f"ground_truth/{d}" for d in defects]
+    mask_dirs = [f"ground_truth/{CALIBRATION}/{d}" for d in defects]
     masks = mask_dirs if all((cat / m).is_dir() for m in mask_dirs) else None
     return Folder(
         name=view,
         root=cat,
         normal_dir="train/good",
-        normal_test_dir="test/good",
-        abnormal_dir=[f"test/{d}" for d in defects],
+        normal_test_dir=f"{CALIBRATION}/good",
+        abnormal_dir=[f"{CALIBRATION}/{d}" for d in defects],
         mask_dir=masks,
+        # Validation (where anomalib fits the threshold and score scaling) is the whole
+        # calibration split, not a share of the test images (anomalib's default).
+        val_split_mode="same_as_test",
         train_batch_size=32,
         eval_batch_size=32,
         num_workers=workers,
@@ -72,7 +86,7 @@ def main() -> None:
     ap.add_argument(
         "--data-root",
         type=Path,
-        default=Path("data/aip_synth_v0.1"),
+        default=Path("data/aip_synth_v0.2"),
         help="Synthetic nut dataset folder, the one holding top/ and side/",
     )
     ap.add_argument("--view", choices=["top", "side"], required=True)
@@ -136,7 +150,10 @@ def main() -> None:
         "model": a.model,
         "backbone": a.backbone or "default",
         "input_size": list(size),
+        # Where the PASS/FAIL threshold was fitted, and where these metrics come from.
+        "threshold_fitted_on": CALIBRATION,
         # Metric values come back as tensors; round them to plain floats for JSON.
+        "metrics_split": CALIBRATION,
         "metrics": {k: round(float(v), 4) for k, v in metrics.items()},
         "onnx": str(onnx_path),
     }
