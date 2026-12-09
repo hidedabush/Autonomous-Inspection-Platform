@@ -45,6 +45,9 @@ Date        Step  Change                            One line
 2026-12-08  6     Plan v0.2 and a fair test         Causes of the good-nut false alarms found;
                                                     ADR D26-D33: ring lights, 4 data splits,
                                                     locked fresh + stress tests, pass mark
+2026-12-08  7     Render v0.2: lights and splits    Ring light per camera + low-angle ring, 4
+                                                    splits, stress conditions; no image clips in
+                                                    the previews (v0.1: up to 34%)
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -406,6 +409,63 @@ Order of the next steps:
   10 one change at a time on calibration (input 384, coreset size, background mask, then
      wide_resnet50_2), the user picks what to keep
   11 locked fresh and stress tests, graded once against the pass mark
+
+====================================================================================================
+STEP 7 - 2026-12-08 - Render v0.2: ring lights, splits, stress (ml/configs/nut_synth_v0.2.yaml)
+====================================================================================================
+
+render_nut.py now lights the nut the way the station is planned to (a ring light per camera and a
+low ring around the fixture), writes four splits, and renders a stress split with conditions
+wider than training. v0.1's config is kept; its script version is in commit 22602bc, because the
+folder layout changed.
+
+Decisions made with the user during the step (ADR-0002):
+  D34 all three ring lights on for every image (cameras fire together).
+  D35 a low-angle ring around the fixture, asked for after the first previews (see 3 below).
+  Render time accepted at ~6.5 h instead of ~4 h, keeping all set sizes and 256 samples.
+
+What changed:
+  - Ring lights: a flat glowing annulus (30-70 mm diameter) mounted on each camera's lens plane,
+    i.e. a diffused LED ring. Brightness +-10% per ring per pose.
+  - Low ring: an upright glowing band, 35 mm radius, 1-10 mm above the fixture, shining inward.
+  - Splits: train 800 good; calibration 100 good + 20 per defect; test_fresh 100 + 30 per defect;
+    test_stress 60 + 20 per defect. Each has its own seed; pose ids are unique over the whole set
+    and don't depend on --limit or the new --splits option.
+  - Layout: <view>/<split>/<class>/, masks in <view>/ground_truth/<split>/<defect>/, hidden
+    defects in <view>/hidden/<split>/<defect>/. Contact sheets per view and split.
+  - Stress (test_stress only): ring brightness +-35%, light tinted warmer or cooler (red x(1+t),
+    blue x(1-t), |t| <= 0.08), each camera up to 0.5 deg off aim and 0.5 mm off its spot, zinc and
+    fixture shade and roughness from wider ranges, then Gaussian blur (sigma 0.3-1.5 px) and
+    sensor noise (sigma 1-4 grey levels) on the image. All recorded in meta/<pose>.json.
+  - Cameras are now set per pose (needed for the stress offsets); the ring lights move with them.
+  - render.exposure added to the config (left at 0: brightness is set by the light strengths).
+
+Tuning on previews (2 poses per class and split), measured with a script, not by eye:
+  1. Ring strength 10: the top face mirrored the top camera's own ring and clipped 22-34% of the
+     top image; the fixture rendered mid-grey. Strength 2.5 still clipped a top face at 22%.
+     Strength 1.0: top face 142-174 of 255, fixture 22-47, no clipping. Kept.
+  2. Stress camera offsets of 2 deg / 1 mm pushed the nut partly out of the 17.5 mm frame (2 deg
+     moves the image ~3.5 mm, the frame has ~2.3 mm to spare). Reduced to 0.5 deg / 0.5 mm.
+  3. Side views: the vertical hex flats came out nearly black (median ~30 of 255): a shiny
+     vertical flat mirrors the fixture into a camera looking 25 deg down, not the camera's ring.
+     Cracks and folds sit on the flats, so the user chose a low-angle light (D35).
+       low ring strength   side flats (median)   clipping
+       0 (off)             24-34                 none
+       1.0                 62 (8-100)            none in 72 preview images
+       1.5                 84-101                top view: chamfer corners clip up to 3%
+       2.0                 95-114                0.1% glints
+       5.0                 142-168               3.5% of the top view
+     1.5 was tried first; the sloped chamfer corners in the top view mirror the low ring and
+     clipped up to 3% of two top images. 1.0 kept: no clipping anywhere, flats twice as bright as
+     without it.
+  4. Speed: ~17 s per pose (glowing meshes render slower than v0.1's lamps), ~6.5 h in all.
+
+Checked (final preview: calibration and test_stress, 2 poses per class, 72 images):
+  - No image has more than 0.005% of its pixels at 255 (v0.1 previews: 5 of 14 top views clipped
+    10-34%).
+  - Masks still match the defects in the contact sheets; the crack is visible on a lit flat.
+  - Stress images stay in frame and show the tint, blur and noise.
+  - ruff format / ruff check pass.
 
 ====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS

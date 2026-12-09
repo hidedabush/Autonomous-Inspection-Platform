@@ -1,0 +1,113 @@
+# Render settings for the synthetic nut dataset v0.2 (ml/synthetic/render_nut.py).
+# Decisions behind these values: docs/adr/0002-synthetic-nut-data-from-cad.md (D-numbers below).
+# v0.2 changes from v0.1: a ring light around each camera lens instead of random lights (D29,
+# D34), four data splits with locked tests (D28, D32), and a stress split (D33). Cameras,
+# framing, meshes and masks are unchanged (D30).
+# Paths are relative to the repo root (aip/).
+
+dataset: aip_synth_v0.2
+mesh_dir: data/Nut_dataset/meshes        # written by ml/synthetic/fusion_export_meshes (step 1)
+out_dir: data/aip_synth_v0.2             # git-ignored; copy to Drive
+
+ideal_mesh: AIP.Ideal.nut1.stl
+defects:                                 # class name -> mesh (all rendered in every view, D9)
+  cracked: AIP.cracked.nut.stl
+  cut: AIP.cut.nut.stl
+  fold: AIP.fold.nut.stl
+  missinghole: AIP.missinghole.nut.stl
+  missingthread: AIP.missingthread.nut.stl
+
+# Data splits (D28, D32). Every pose is seen by all three cameras. Each split has its own seed,
+# and each pose draws from (seed, pose id), so no pose repeats between splits and a pose renders
+# the same whichever poses ran before it.
+#   train         good nuts only; the model learns "good" from these
+#   calibration   PASS/FAIL threshold and every tuning choice
+#   test_fresh    LOCKED until the end: same conditions as training
+#   test_stress   LOCKED until the end: conditions never trained on (the "stress" block below)
+splits:
+  train:       {seed: 1001, good: 800, per_defect: 0}
+  calibration: {seed: 3003, good: 100, per_defect: 20}
+  test_fresh:  {seed: 4004, good: 100, per_defect: 30}
+  test_stress: {seed: 5005, good: 60, per_defect: 20, stress: true}
+
+mesh:
+  units_to_m: 0.001                      # the STLs are in millimetres (checked in step 1)
+  up_axis: Y                             # Fusion's up axis; the nut's thickness runs along Y
+  # Smooth shading below this angle, sharp edges above. 30 left radial streaks on the flat top
+  # face (shading across its long thin triangles); 10 removes them and keeps threads smooth.
+  smooth_angle_deg: 10
+
+render:
+  resolution: 1024                       # square, tight on the nut (D20)
+  # 256 samples, no denoiser: ~10 s for the three images. The denoiser added ~10 s per render
+  # (CPU or GPU) and could smooth away the 1-2 px crack; the leftover grain looks like sensor noise.
+  samples: 256
+  denoise: false
+  device: CUDA                           # OptiX falls back to CPU in WSL (step 2)
+  exposure: 0.0                          # camera exposure in stops; tuned on the previews (step 7)
+
+cameras:
+  # Square field of view at the nut, in mm. The nut is 12.85 mm across its corners, plus up to
+  # 2 mm of fixture jitter, so 17.5 mm makes it fill about 85% of the frame (D20).
+  frame_mm: 17.5
+  distance_mm: 100                       # camera to nut centre; placeholder until the station is built (D13)
+  top: {}                                # straight down
+  side:
+    elevation_deg: 25                    # looking down at the nut (D23)
+    azimuths_deg: {a: 0, b: 180}         # two side cameras on opposite sides (D22)
+
+# Fixture holds the nut in a fixed spot, same face up, free to rotate (D7).
+pose:
+  yaw_deg: [0, 360]
+  xy_jitter_mm: 1.0
+
+materials:
+  zinc:                                  # zinc-plated steel (D4)
+    base_color_min: [0.76, 0.78, 0.82]
+    base_color_max: [0.88, 0.90, 0.94]
+    roughness: [0.20, 0.45]
+  fixture:                               # dark matte (D8)
+    grey: [0.02, 0.06]
+    roughness: [0.6, 0.9]
+
+# One diffused ring light around each camera lens, mounted with the camera and facing the nut
+# (D29). All three are on for every image (D34), so each image also shows the other two rings'
+# reflections. Each ring's brightness varies a little per pose, as LED rings and drivers do.
+ring_lights:
+  inner_diameter_mm: 30
+  outer_diameter_mm: 70
+  strength: 1.0                          # emission strength of the diffuser; 1.0 keeps the top face unclipped (step 7)
+  variation: 0.10                        # +-10% per ring per pose
+  world_strength: [0.02, 0.06]           # dim ambient light inside the station
+
+# Low-angle ring light around the fixture (D35): an upright band of emitters circling the nut
+# just above the fixture, shining inward. The camera rings alone left the hex flats nearly black
+# in the side views, where cracks and folds sit. Same brightness variation and tint as the rings.
+low_ring:
+  radius_mm: 35
+  z_mm: [1, 10]                          # band from 1 to 10 mm above the fixture
+  strength: 1.0                          # tuned on the previews (step 7)
+
+# test_stress only (D33): conditions wider than training, as a stand-in for real-world surprises.
+stress:
+  ring_variation: 0.35                   # +-35% per ring
+  light_tint: 0.08                       # warmer or cooler light: red x(1+t), blue x(1-t), |t| <= this
+  camera_tilt_deg: 0.5                   # each camera aims up to this far off the nut centre (2.0 pushed the nut out of the 17.5 mm frame)
+  camera_shift_mm: 0.5                   # and sits up to this far off its nominal spot, per axis
+  blur_sigma_px: [0.3, 1.5]              # slight defocus, Gaussian, at the render resolution
+  noise_sigma: [1.0, 4.0]                # sensor noise, Gaussian, in 8-bit grey levels
+  materials:
+    zinc:
+      base_color_min: [0.68, 0.70, 0.72]
+      base_color_max: [0.92, 0.92, 0.92]
+      roughness: [0.12, 0.55]
+    fixture:
+      grey: [0.01, 0.10]
+      roughness: [0.5, 0.95]
+
+# Defect masks (D21): pixels whose depth differs between the defect nut and the ideal nut in the
+# same pose. Where both surfaces are the same, rendered depth matches exactly (measured in step
+# 3), so 0.02 mm is safe and still finds the crack (0.07-0.09 mm deep, 1-2 px wide).
+mask:
+  depth_mm: 0.02
+  min_pixels: 20                         # fewer pixels than this = defect hidden in this view

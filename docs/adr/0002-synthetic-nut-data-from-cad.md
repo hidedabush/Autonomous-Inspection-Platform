@@ -64,6 +64,8 @@ view are few for that much lighting variety.
 | D31 | Backbone | resnet18 only (it beat wide_resnet50_2 on false alarms, size and speed in v0.1); wide_resnet50_2 only if resnet18 can't reach D27. Every candidate is graded through TensorRT FP16, the runtime the C++ side uses |
 | D32 | Size of v0.2 | ~1,400 poses (~4 h render): train 800 good; calibration 100 good + 20 per defect; test_fresh 100 good + 30 per defect; test_stress 60 good + 20 per defect |
 | D33 | Stress test | test_stress uses conditions never seen in training (ring brightness, light colour, small camera misplacement, defocus, sensor noise, zinc and fixture shade outside the training range) as a stand-in for real-world surprises |
+| D34 | Strobing | All three ring lights are on for every image; the cameras fire together, so each image also shows the other rings' reflections |
+| D35 | Low-angle light | A low ring light around the fixture (upright band, 35 mm radius, 1–10 mm high) lights the hex flats, which the camera rings alone left nearly black in the side views. The station needs it too |
 
 ## Consequences
 - The models match our part's geometry and our defect types before any hardware exists, and
@@ -78,6 +80,7 @@ view are few for that much lighting variety.
 - The hardware team needs three cameras instead of two (D5, D22).
 - The camera, crop and lighting in the renders are guesses until the station is built (D13) and
   must be updated to match it.
-- v0.2: the station needs a ring light per camera (D29). Metrics reported before the locked sets
+- v0.2: the station needs a ring light per camera (D29) and a low-angle ring around the fixture
+  (D35). Metrics reported before the locked sets
   are opened come from the calibration split only, and the locked results are the ones that
   decide whether to move on to real photos (D27, D28).
