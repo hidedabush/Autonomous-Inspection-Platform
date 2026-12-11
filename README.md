@@ -73,9 +73,9 @@ pip install -r ml/requirements.txt
 python ml/training/check_env.py   # confirms the GPU is visible
 ```
 
-## Working agreement
+## Contributions and working rules
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: one Jira ticket per branch, branch name starts with the ticket key, every change goes through a pull request with one review, and `main` must always build.
+[CONTRIBUTING.md](CONTRIBUTING.md) lists who built what, with the commit for each piece, and the working rules. Short version: `main` must always build, no datasets or model weights in git, and big decisions go in `docs/adr/`. The nut CAD files and data are from Diego Salinas.
 
 ## Docs
 
