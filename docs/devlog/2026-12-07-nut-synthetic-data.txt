@@ -16,12 +16,14 @@ How the pieces will connect:
   Fusion (Windows)             BlenderProc (WSL)                 Python training (WSL)
   +--------------------+      +---------------------------+     +----------------------------+
   | fusion_export_     | ---> | render_nut.py             | --> | train_anomaly.py --format  |
-  | meshes.py: 6 STLs  |      | top + side views, random  |     | folder, one model per view |
-  +--------------------+      | pose / light / zinc       |     +----------------------------+
+  | meshes.py: 6 STLs  |      | top + 2 side cameras,     |     | folder; top model + side   |
+  +--------------------+      | random pose/light/zinc,   |     | model                      |
+                              | depth-based defect masks  |     +----------------------------+
                               +---------------------------+                  |
                                                                              v
-                                                  verify_onnx.py (per view) + eval_two_view.py
-                                                  -> TensorRT engines -> C++ TrtClassifier x2
+                                                  verify_onnx.py (per view) + combined verdict
+                                                  over the 3 images -> TensorRT engines (2)
+                                                  -> C++ TrtClassifier x2
 
 Date        Step  Change                            One line
 ----------  ----  --------------------------------  ----------------------------------------------
@@ -31,6 +33,27 @@ Date        Step  Change                            One line
                                                     CAD files to STL; meshes checked against ideal
 2026-12-07  2     BlenderProc environment           BlenderProc + Blender 4.2.1 in WSL; test nut
                                                     render runs on the GPU (CUDA)
+2026-12-07  3     Render script and config          render_nut.py renders top + 2 side cameras
+                                                    with depth-based defect masks; previews
+                                                    reviewed with the user
+2026-12-07  4     Nut-only training and evaluation  train/verify take --view top|side on the nut
+                                                    set; per-defect rates, score CSVs, combined
+                                                    3-camera verdict; all MVTec/bottle removed
+2026-12-07  5     Render and train the full set     1,020 renders; top + side models for both
+                                                    backbones; resnet18 judges 88.6% of nuts
+                                                    right, the top camera is the weak view
+2026-12-08  6     Plan v0.2 and a fair test         Causes of the good-nut false alarms found;
+                                                    ADR D26-D33: ring lights, 4 data splits,
+                                                    locked fresh + stress tests, pass mark
+2026-12-08  7     Render v0.2: lights and splits    Ring light per camera + low-angle ring, 4
+                                                    splits, stress conditions; no image clips in
+                                                    the previews (v0.1: up to 34%)
+2026-12-08  8     Fair threshold, locked tests      Threshold fitted on calibration only; locked
+                                                    splits need --final and are logged; per-nut
+                                                    verdict from TensorRT scores
+2026-12-11  9     Shared resize, capped memory      The resize mismatch caused the false alarms;
+                                                    with one area-resize everywhere, calibration
+                                                    per nut: 99% caught, 3% good failed
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -167,9 +190,400 @@ Seen in the test images, to fix in step 3:
     decide whether "missing thread" is visible.
 
 ====================================================================================================
+STEP 3 - 2026-12-07 - Render script and config (ml/synthetic/render_nut.py, ml/configs/nut_synth_v0.1.yaml)
+====================================================================================================
+
+One command renders the whole synthetic dataset from the six meshes: every nut pose is seen by
+three cameras, and every defect image gets a pixel mask that also says whether the defect is
+visible from that camera at all.
+
+Decisions made with the user before writing it (ADR-0002):
+  D20 square 1024x1024 renders tight on the nut; D21 defect masks; D22 two side cameras 180
+  degrees apart (a single side camera saw only 2-3 of 6 flats, so far-side defects would be
+  labelled "defective" in images that show none); D23 side cameras tilted 25 degrees down;
+  D5/D6 revised: three cameras, one top model and one side model shared by both side cameras.
+
+How it works:
+  - Scene, once: the six meshes loaded (vertices welded so smooth shading works, mm -> m, Y-up ->
+    Z-up), a dark matte fixture plane, up to three area lights, and three fixed cameras aimed at
+    the nut's centre. The field of view is 17.5 mm square at 100 mm (nut ~85% of the frame).
+  - Per pose: the random generator is seeded with (split seed, pose id), so a pose renders the same
+    whatever ran before it. It draws yaw (0-360), offset (+-1 mm), zinc colour and roughness,
+    fixture grey and roughness, 1-3 lights (position, size, power) and ambient strength, then
+    renders the three cameras at 256 samples.
+  - Defect poses: depth is rendered twice more at 1 sample, with the defect nut and with the ideal
+    nut in the same pose. Pixels whose depth differs by more than 0.02 mm form the mask; under 20
+    pixels means hidden, and the image goes to hidden/ instead of test/.
+  - Output: top/ and side/ datasets (train/good, test/good, test/<defect>, ground_truth masks,
+    hidden/), labels.csv, meta/<pose>.json with every random value, render_info.json, and
+    contact sheets. Finished poses are skipped on a restart.
+
+Problems found in the previews and fixed:
+  1. Every defect mask covered the whole image (1,048,576 of 1,048,576 pixels). Tracing it showed
+     BlenderProc's normals output was empty in this scene (every pixel [0.5, 0.5, 0.5], a zero
+     vector), so normal "differences" were 90 degrees everywhere. Masks now use depth only.
+  2. Measuring depth differences showed surfaces common to both nuts match exactly (0.000 mm), so
+     the 0.06 mm tessellation noise from step 1 doesn't appear in renders. The threshold went from
+     0.1 to 0.02 mm, which finds the crack: a clean zigzag line, 1-2 px wide, up to 0.09 mm deep.
+     The planned 3x3 noise clean-up was removed because it would erase that line.
+  3. Side camera b was upside down. BlenderProc's rotation_from_forward_vec flipped it; a look-at
+     with world Z up now orients both side cameras.
+  4. Far too bright (fixture rendered light grey). Light power lowered from 0.2-0.8 W to
+     0.015-0.06 W, and Blender's film-style tone mapping replaced by "Standard" sRGB, closer to an
+     industrial camera.
+  5. Radial streaks on the flat top face of every nut (shading across long thin triangles).
+     Smooth-shading angle lowered from 30 to 10 degrees: streaks gone, threads still smooth.
+  6. About 3 hours for the full set. Timing showed the denoiser costs ~10 s per render call on CPU
+     or GPU, while 256 samples without it take ~10 s for three 1024x1024 images. The denoiser is
+     off: the leftover grain looks like sensor noise, and denoising could blur the crack. Depth
+     passes skip it too (10 s -> 0.7 s). Now ~15 s per pose, ~1.5 h in all. (Cycles' persistent
+     data was tried and made no difference, so it isn't used.)
+
+Preview results (2 poses per class, 42 images):
+  - Masks match the defects in the contact sheets: crack zigzag, cut slot, fold bulge, filled
+    bore, missing thread ridges.
+  - Which camera sees what, in these poses: crack only from one side camera (hidden from the top
+    and the other side); fold from the top and side b, hidden from side a; cut, missing hole and
+    missing thread from all three.
+  - Fixture brightness 26-92 of 255. Side views clip under 2%. 5 of 14 top views clip 10-34%,
+    where the flat zinc face mirrors a light straight into the camera.
+
+Decisions (user):
+  - Lighting: keep the random lights, glare included, so the model learns to cope with whatever
+    the station's lighting turns out to be. Diffuse dome lighting, capping glare and mixing the
+    two were the other options.
+  - Contact sheets reviewed and approved; full render started.
+
+Note: render_nut.py starts with "import blenderproc as bproc  # noqa: I001" because BlenderProc
+requires that line first and ruff's import sorting would otherwise move it.
+
+====================================================================================================
+STEP 4 - 2026-12-07 - Nut-only training and evaluation code
+====================================================================================================
+
+Training and checking now work on the synthetic nut set only, one model per --view (top, side),
+and a new script turns the three camera images of each nut into the station's verdict.
+
+Decision (user, mid-step): train only the nut; remove every other material (ADR-0002 D25).
+  Removed: the MVTec code paths in train_anomaly.py and verify_onnx.py; the trained bottle model
+  ml/runs/patchcore/bottle (628 MB) and its test images ml/runs/ppm (both git-ignored, deleted
+  for good); the local MVTec datasets in Downloads (mvtec_anomaly_detection 5.0 GB, bottle,
+  metal_nut, hazelnut). The planned bottle regression check was dropped with them. The MVTec
+  versions of the scripts remain in git history (9a009df). data/README.md keeps the MVTec row,
+  marked "not used", because the team's copy in Drive still exists; the Jira backlog CSV and the
+  license note still mention MVTec and were left as they are.
+
+What changed:
+  ml/training/train_anomaly.py
+    --view top|side (replaces --category); --data-root defaults to data/aip_synth_v0.1. Uses
+    anomalib's Folder datamodule: train/good for training; test/good and every other test/
+    folder for evaluation; masks from ground_truth/<defect> when every defect type has them
+    (anomalib pairs masks to images by sorted path and checks that the image name appears in the
+    mask name, which the render naming satisfies). hidden/ is never read. Run folder:
+    ml/runs/<model>-<backbone>/<dataset>/<view>, e.g. patchcore-resnet18/aip_synth_v0.1/top.
+  ml/export/verify_onnx.py
+    --view top|side; prints the FAIL rate per class (detection rate for defects, false alarms for
+    good); --scores-csv writes path, class, subset, score for every image; --include-hidden also
+    scores hidden/ images for that CSV, never for the metrics.
+  ml/export/eval_views.py (new; the plan's eval_two_view.py, renamed now that there are three
+  cameras)
+    Joins labels.csv with the top and side score CSVs. Reports per-camera detection rates
+    (visible defects only), the per-nut verdict (FAIL if any of the three images scores >= 0.5),
+    how many defective nuts no camera can see, and nut-level accuracy.
+  ml/export/README.md, ml/README.md, data/README.md: nut-only commands and plan.
+
+Checked (smoke test on the 2-poses-per-class preview, not the real set):
+  Trained resnet18 top and side models, verified both with score CSVs including hidden images,
+  and combined them: the whole chain runs and writes run_info.json, scores.csv and combined.json.
+  The numbers themselves mean nothing with 2 training images. ruff format and ruff check pass.
+  The "axes_input_to_attribute" RuntimeError printed during export is the known opset-14
+  down-conversion failure from the 2026-11-09 log; the model is exported at opset 18 as before.
+
+Seen during the smoke test, to watch in step 5: the model input is 256x256, so a 1024x1024
+render is shrunk 4x. The crack, 1-2 px wide at 1024, becomes under 1 px.
+
+====================================================================================================
+STEP 5 - 2026-12-07 - Full render and training matrix (2 views x 2 backbones)
+====================================================================================================
+
+Rendered the full v0.1 set and trained four PatchCore models: top and side, each with resnet18 and
+the default wide_resnet50_2. Each was exported to ONNX, checked against a TensorRT FP16 engine, and
+combined per backbone with eval_views.py. No model files are committed (ml/runs is git-ignored).
+
+Data: data/aip_synth_v0.1, 340 poses x 3 cameras = 1,020 images (train 200 good; test 40 good and
+20 per defect), about 10 s per pose on the RTX 4060.
+
+Defect visibility in the test set (from the depth masks):
+  cracked   top 0/20, side a 12/20, side b 7/20; 1 cracked nut is seen by no camera
+  fold      top 20/20, side a 10/20, side b 10/20
+  cut, missinghole, missingthread: visible to all three cameras
+
+Problem found and fixed:
+  Training stopped when it loaded the masks: anomalib joins mask_dir to the dataset root itself, so
+  the absolute path came out doubled (data/aip_synth_v0.1/top/data/aip_synth_v0.1/top/
+  ground_truth/cut). train_anomaly.py now passes mask folders relative to the root
+  (ground_truth/<defect>). The runner script now stops on a training failure instead of going on
+  to export.
+
+Results. Rates are "share of images failed" at the 0.5 threshold: for good images that is the
+false-alarm rate, for defects the catch rate (visible defects only). Per-nut: a nut fails if any of
+its three images fails.
+
+                                   resnet18              wide_resnet50_2 (default)
+  Top    image AUROC (train eval)  0.858                 0.844
+         good false alarms         27.5%                 95%
+         TensorRT FP16 latency     3.21 ms               5.99 ms
+  Side   image AUROC (train eval)  0.998                 0.998
+         image AUROC (TensorRT)    0.994                 0.916
+         good false alarms         8.8%                  97.5%
+         TensorRT FP16 latency     4.26 ms               8.86 ms
+  ONNX weights (top / side)        92 MB / 137 MB        384 MB / 624 MB
+  ORT vs TensorRT                  max diff 0.024,       -
+                                   1 verdict flip (top)
+
+  Per camera (resnet18)            top     side a   side b
+    good wrongly failed            30%     7.5%     10%
+    cracked caught                 -       100%     100%
+    cut caught                     100%    100%     100%
+    fold caught                    80%     100%     100%
+    missinghole caught             100%    100%     100%
+    missingthread caught           45%     90%      90%
+
+  Per nut                          resnet18              wide_resnet50_2
+    good wrongly failed            37.5%                 100%
+    cracked caught                 95% (1 unseen)        100%
+    cut, fold, missinghole,
+    missingthread caught           100%                  100%
+    nuts judged correctly          88.6%                 71.4%
+
+What it means:
+  - The side cameras separate good from defective well. The top view does not (AUROC about 0.85
+    with either backbone). A likely cause, not yet tested: the glare on the flat zinc face varies
+    more between renders than the defects change the image.
+  - The 0.5 threshold is anomalib's automatic one, picked on a small validation split; it is too
+    low here, so good nuts get false alarms. wide_resnet50_2 fails almost every good nut for that
+    reason, though its ranking (AUROC) is close to resnet18's.
+  - resnet18 is better on every count that matters here (false alarms, size, speed). Backbone and
+    threshold are for the user to decide (see follow-ups).
+  - The crack shrinks to under 1 px at the 256 input, yet the side model still flags every visible
+    one.
+
+Files: ml/runs/patchcore-{resnet18,default}/aip_synth_v0.1/{top,side}/ (train.log, verify.log,
+run_info.json, scores.csv, ONNX + FP16 engine) and combined.json per backbone.
+
+Visual review: a private results page shows each camera's example images with heat maps and the
+tables above, for choosing camera angles later.
+
+====================================================================================================
+STEP 6 - 2026-12-08 - Plan for v0.2: fewer false alarms and an independent test
+====================================================================================================
+
+Before real photos, the synthetic result has to be trustworthy: v0.1 wrongly fails 37.5% of good
+nuts, and its test was not independent of the threshold. This step records why and what v0.2
+changes. Docs only.
+
+Causes found:
+  1. Threshold tuned on the test pool. train_anomaly.py uses anomalib's Folder datamodule with its
+     default validation split, which is carved out of the test images. anomalib fits the score
+     normalisation and the 0.5 PASS/FAIL threshold on that validation part, so the threshold was
+     picked from the same pool it was graded on, and from only ~20 good images per view.
+  2. Random lights. 5 of 14 preview top views clipped 10-34% of the image where the flat zinc face
+     mirrored a light. Glare that varies this much changes a good image more than a defect does,
+     which fits the top view's AUROC of ~0.85 against the side views' 0.998.
+  3. 200 good training images per view are few for that much lighting variety.
+
+Decisions (user), ADR-0002 D26-D33:
+  - Misses and false alarms matter equally. Pass mark per nut: >=95% caught and <=5% good
+    failed on the locked fresh test; >=90% and <=10% on the locked stress test.
+  - Four splits with their own seeds: train 800 good; calibration 100 good + 20 per defect, used
+    for the threshold and every tuning choice; test_fresh 100 good + 30 per defect and
+    test_stress 60 good + 20 per defect, locked until the end and graded once.
+  - test_stress renders conditions never trained on: ring brightness, light colour, small camera
+    misplacement, defocus, sensor noise, zinc and fixture shade outside the training range.
+  - Lighting: one diffused ring light around each camera lens, fixed, small brightness variation.
+    Camera angles unchanged so the comparison with v0.1 stays clean.
+  - resnet18 only; wide_resnet50_2 only if resnet18 misses the pass mark. "Perfect the model in
+    Python, then CUDA" vs "CUDA first": the export path (ONNX -> TensorRT -> C++ TrtClassifier)
+    already is the CUDA runtime, so each candidate model is graded through TensorRT FP16 while
+    tuning, and no network code is written in CUDA by hand.
+  - Render budget ~4 h (~1,400 poses).
+
+Order of the next steps:
+  7 render config v0.2 + ring lights + splits + stress (previews reviewed with the user)
+  8 train/verify/eval read the splits; threshold fitted on calibration only
+  9 full render and resnet18 baseline, graded on calibration
+  10 one change at a time on calibration (input 384, coreset size, background mask, then
+     wide_resnet50_2), the user picks what to keep
+  11 locked fresh and stress tests, graded once against the pass mark
+
+====================================================================================================
+STEP 7 - 2026-12-08 - Render v0.2: ring lights, splits, stress (ml/configs/nut_synth_v0.2.yaml)
+====================================================================================================
+
+render_nut.py now lights the nut the way the station is planned to (a ring light per camera and a
+low ring around the fixture), writes four splits, and renders a stress split with conditions
+wider than training. v0.1's config is kept; its script version is in commit 22602bc, because the
+folder layout changed.
+
+Decisions made with the user during the step (ADR-0002):
+  D34 all three ring lights on for every image (cameras fire together).
+  D35 a low-angle ring around the fixture, asked for after the first previews (see 3 below).
+  Render time accepted at ~6.5 h instead of ~4 h, keeping all set sizes and 256 samples.
+
+What changed:
+  - Ring lights: a flat glowing annulus (30-70 mm diameter) mounted on each camera's lens plane,
+    i.e. a diffused LED ring. Brightness +-10% per ring per pose.
+  - Low ring: an upright glowing band, 35 mm radius, 1-10 mm above the fixture, shining inward.
+  - Splits: train 800 good; calibration 100 good + 20 per defect; test_fresh 100 + 30 per defect;
+    test_stress 60 + 20 per defect. Each has its own seed; pose ids are unique over the whole set
+    and don't depend on --limit or the new --splits option.
+  - Layout: <view>/<split>/<class>/, masks in <view>/ground_truth/<split>/<defect>/, hidden
+    defects in <view>/hidden/<split>/<defect>/. Contact sheets per view and split.
+  - Stress (test_stress only): ring brightness +-35%, light tinted warmer or cooler (red x(1+t),
+    blue x(1-t), |t| <= 0.08), each camera up to 0.5 deg off aim and 0.5 mm off its spot, zinc and
+    fixture shade and roughness from wider ranges, then Gaussian blur (sigma 0.3-1.5 px) and
+    sensor noise (sigma 1-4 grey levels) on the image. All recorded in meta/<pose>.json.
+  - Cameras are now set per pose (needed for the stress offsets); the ring lights move with them.
+  - render.exposure added to the config (left at 0: brightness is set by the light strengths).
+
+Tuning on previews (2 poses per class and split), measured with a script, not by eye:
+  1. Ring strength 10: the top face mirrored the top camera's own ring and clipped 22-34% of the
+     top image; the fixture rendered mid-grey. Strength 2.5 still clipped a top face at 22%.
+     Strength 1.0: top face 142-174 of 255, fixture 22-47, no clipping. Kept.
+  2. Stress camera offsets of 2 deg / 1 mm pushed the nut partly out of the 17.5 mm frame (2 deg
+     moves the image ~3.5 mm, the frame has ~2.3 mm to spare). Reduced to 0.5 deg / 0.5 mm.
+  3. Side views: the vertical hex flats came out nearly black (median ~30 of 255): a shiny
+     vertical flat mirrors the fixture into a camera looking 25 deg down, not the camera's ring.
+     Cracks and folds sit on the flats, so the user chose a low-angle light (D35).
+       low ring strength   side flats (median)   clipping
+       0 (off)             24-34                 none
+       1.0                 62 (8-100)            none in 72 preview images
+       1.5                 84-101                top view: chamfer corners clip up to 3%
+       2.0                 95-114                0.1% glints
+       5.0                 142-168               3.5% of the top view
+     1.5 was tried first; the sloped chamfer corners in the top view mirror the low ring and
+     clipped up to 3% of two top images. 1.0 kept: no clipping anywhere, flats twice as bright as
+     without it.
+  4. Speed: ~17 s per pose (glowing meshes render slower than v0.1's lamps), ~6.5 h in all.
+
+Checked (final preview: calibration and test_stress, 2 poses per class, 72 images):
+  - No image has more than 0.005% of its pixels at 255 (v0.1 previews: 5 of 14 top views clipped
+    10-34%).
+  - Masks still match the defects in the contact sheets; the crack is visible on a lit flat.
+  - Stress images stay in frame and show the tint, blur and noise.
+  - ruff format / ruff check pass.
+
+====================================================================================================
+STEP 8 - 2026-12-08 - Fair threshold and locked tests (train_anomaly, verify_onnx, eval_views)
+====================================================================================================
+
+The scripts now keep the threshold away from the test images and make it hard to look at the
+locked tests by accident.
+
+Found: anomalib 2.7's Folder datamodule defaults to val_split_mode "from_test" with ratio 0.5. In
+v0.1 half of the test images fitted the threshold and score scaling, and verify_onnx.py then
+graded all of them, that half included.
+
+What changed:
+  ml/training/train_anomaly.py
+    Trains on train/good; evaluation and validation are both the calibration split
+    (val_split_mode "same_as_test"), so the threshold comes from calibration only. Masks from
+    ground_truth/calibration/<defect>. Default data root data/aip_synth_v0.2. run_info.json
+    records threshold_fitted_on and metrics_split ("calibration").
+  ml/export/verify_onnx.py
+    --split calibration|test_fresh|test_stress (default calibration). The two test splits
+    refuse to run without --final, and each --final run is appended to
+    <data-root>/locked_access.log (time, split, view, model) before any score is printed. With
+    --tensorrt the score CSV gets a trt_score column (hidden images too). Subset column is now
+    "visible" or "hidden".
+  ml/export/eval_views.py
+    --split picks the nuts to judge; --engine tensorrt (default) or onnx picks the score column,
+    so the per-nut verdict is the TensorRT FP16 one the station would give (D31).
+  ml/export/README.md: v0.2 commands, splits, and the one-time final grading (section 3).
+
+Checked (smoke test on a 2-poses-per-class render, rendered next to the full v0.2 run; the
+numbers mean nothing with 2 training images):
+  - Top and side models train; run_info.json says threshold_fitted_on: calibration.
+  - verify_onnx on calibration with --tensorrt --include-hidden: CSV has score and trt_score;
+    TensorRT vs ONNX Runtime max diff 0.015-0.018, 0 verdict flips.
+  - verify_onnx --split test_stress without --final stops with the "locked" message; with
+    --final it runs and locked_access.log gets one line per view.
+  - eval_views on calibration and test_stress with TensorRT scores writes combined_<split>.json.
+  - ruff format / ruff check pass.
+
+====================================================================================================
+STEP 9 - 2026-12-11 - Baseline, the resize mismatch, and one shared image preparation
+====================================================================================================
+
+The full v0.2 render (1,410 poses, 4,230 images) finished after one WSL restart (resumed). The
+first resnet18 top model then still wrongly failed 58% of good calibration nuts through TensorRT,
+although anomalib's own evaluation reported AUROC 0.999. The side model was stopped: with 1,600
+training images its coreset search filled the 8 GB GPU, spilled into shared memory and ran at
+1.8 it/s (~24 h left).
+
+Found: the exported model resizes its input inside the graph with torchvision (bilinear +
+antialias), and training fed it 1024 px renders. verify_onnx.py and the C++ aip::to_model_input
+shrink to 256 px first with area averaging (cv2.INTER_AREA). Same ONNX model, same 180 top
+calibration images:
+  resize before the model       AUROC    good wrongly failed   defects caught
+  cv2.INTER_AREA (as the C++)   0.968    61%                   100%
+  torchvision (as training)     0.999     1%                    99%
+The v0.1 false alarms (37.5% of good nuts) most likely had the same cause.
+
+Station constraints from the user (ADR-0002 D36-D38): original Jetson Nano 4 GB, under 1 s per
+nut, a cover that blocks room light.
+
+What changed (ADR-0002 D39, D40):
+  ml/training/prepare_inputs.py (new)
+    Copies a dataset to <src>_<size> with every image cropped (optional per-view box, --crop)
+    and area-averaged to 256 px, masks re-thresholded. Side train keeps one camera per pose
+    (even ids a, odd ids b): 800 images. Labels and render_info copied.
+  ml/training/train_anomaly.py
+    Default data root data/aip_synth_v0.2_256; refuses training images not at the input size.
+    The model's resize is then a no-op (checked: torchvision Resize to the same size returns the
+    input unchanged). --memory-size (default 16384 patches) sets coreset_sampling_ratio from the
+    training-set size (800 x 32 x 32 patches -> 0.02). run_info.json records both.
+  ml/dashboard/dashboard.py, README.md (new)
+    Terminal dashboard: runs prepare, train/check top, train/check side, combine; progress bar,
+    GPU line, results against the pass mark; keys p / r / s / q; --from <step>. Calibration only.
+  README.md: quick start and the dashboard command.
+
+Results, calibration split, TensorRT FP16, resnet18, 256 px, 16,384-patch memory:
+  camera   AUROC   good wrongly failed   caught (visible defects only)
+  top      0.992    3.0% (3 of 100)      cut/fold/missinghole 100%, missingthread 80%
+  side     0.997    0.0% (0 of 200)      cracked/cut/missinghole/missingthread 100%, fold 95%
+  Per nut (FAIL if any camera >= 0.5), 200 nuts:
+    defective nuts caught 99% (99 of 100; the one miss is a cracked nut no camera can see)
+    good nuts wrongly failed 3% (3 of 100, all from the top camera)
+    nuts judged right 98.0%  (v0.1: 88.6%; first v0.2 top alone: 58% false alarms)
+  Calibration pass mark D27 (fresh): >= 95% caught, <= 5% good failed: met on calibration.
+  TensorRT vs ONNX Runtime: max score diff 0.03-0.05, 1-2 verdict flips per camera, all on
+  images scoring within 0.05 of 0.5. TensorRT 3.2-3.5 ms per image on the RTX 4060 laptop.
+  Coreset search ~19 min per model (16,383 picks at ~14 it/s), down from ~24 h for side.
+
+Margins: the top camera has little room. Good top scores reach 0.531 (median 0.452); its lowest
+missingthread scores are 0.456-0.484 and lowest fold 0.539. The side cameras separate clearly
+(good max 0.412, missingthread min 0.601). With only 100 good calibration nuts, 3% is 3 nuts, so
+the locked fresh test could land either side of the 5% mark.
+
+Not yet measured: time on the Jetson Nano itself (engines must be built there, TensorRT 8.2).
+
+====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
 ====================================================================================================
 
 [ ] Domain gap: render-trained models must be tested on real station photos (ADR D17).
-[ ] Camera spec unknown: renders use a 1920x1080 placeholder until the station cameras are chosen.
-[ ] C++ pipeline runs one classifier; a nut needs two (top + side) with a combined verdict.
+[ ] Camera spec unknown: renders use a square 1024x1024 placeholder (D20) until the station
+    cameras are chosen.
+[ ] Backbone choice: resnet18 recommended from step 5; waiting on the user.
+[x] Threshold / false alarms: caused by the resize mismatch (step 9); 3% on v0.2 calibration.
+[ ] Top view has a thin margin (good up to 0.531, missingthread down to 0.456); cracks are never
+    visible from the top. Options: a per-camera PASS/FAIL line, input 384, more memory.
+[ ] Jetson Nano: check the ONNX loads in TensorRT 8.2 and measure time per nut on the device.
+[ ] Real cameras: measure the crop box per camera and apply it in C++ before to_model_input.
+[ ] C++ pipeline runs one classifier; a nut needs two models (top, side) over three camera images,
+    a fixed square crop per camera, and a combined verdict.
+[ ] Hardware: the station needs three cameras (top + two sides 180 degrees apart, 25 degrees down).
+[ ] Top-view glare: up to a third of the top image can clip on the flat zinc face. Revisit once
+    the station lighting is known.
+[ ] BlenderProc's normals output is empty in this scene (not needed now; depth masks work).

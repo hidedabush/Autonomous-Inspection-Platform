@@ -2,7 +2,27 @@
 
 A GPU-accelerated visual inspection station built by Code Coogs. A sensor triggers a camera, CUDA kernels preprocess the image, an ML model classifies the part as PASS or FAIL, a C++ dashboard shows the result, and an actuator sorts rejects. A core goal is measuring CPU vs. CUDA performance.
 
-> Status: Phase 1 (setup). Most folders hold placeholders. The Jetson board is not here yet; all development targets a desktop NVIDIA GPU for now.
+> Status: the nut inspection model is being trained and checked on images rendered from our CAD (synthetic set v0.2), before moving to real photos. The target device is the original Jetson Nano 4 GB; until it arrives, development runs on a desktop NVIDIA GPU. Progress: [docs/devlog/2026-12-07-nut-synthetic-data.txt](docs/devlog/2026-12-07-nut-synthetic-data.txt); decisions: [ADR-0002](docs/adr/0002-synthetic-nut-data-from-cad.md).
+
+## Quick start
+
+| I want to… | Do this |
+| --- | --- |
+| Build and test the C++ code | `cmake -S . -B build && cmake --build build -j && ctest --test-dir build` (details in [Build](#build-c)) |
+| Set up the ML environment | In WSL: `python -m venv ~/venvs/aip-ml && source ~/venvs/aip-ml/bin/activate && pip install -r ml/requirements.txt` |
+| Render the synthetic nut images | See [ml/synthetic/README.md](ml/synthetic/README.md) (Fusion STL export, then BlenderProc in WSL) |
+| Train and check the models | Run the training dashboard (below) |
+| Grade the locked final tests | Once, by hand: [ml/export/README.md](ml/export/README.md), section 3 |
+
+### Training dashboard
+
+One terminal screen that prepares the images, trains the top and side models, checks them with TensorRT and shows the calibration results, with a progress bar. From PowerShell:
+
+```powershell
+wsl -e bash -lc "source ~/venvs/aip-ml/bin/activate && cd /mnt/c/Users/admin/Downloads/aip-repo-skeleton/aip && python ml/dashboard/dashboard.py"
+```
+
+Keys: **p** pause, **r** resume, **s** stop, **q** quit. Add `--from train_side` (or another step) to start part-way. More in [ml/dashboard/README.md](ml/dashboard/README.md).
 
 ## Pipeline
 
@@ -45,10 +65,12 @@ Force CPU-only: `-DAIP_ENABLE_CUDA=OFF`.
 
 ## ML environment
 
+Training, rendering and the dashboard run in WSL (Ubuntu) with a desktop NVIDIA GPU:
+
 ```bash
-cd ml
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python -m venv ~/venvs/aip-ml && source ~/venvs/aip-ml/bin/activate
+pip install -r ml/requirements.txt
+python ml/training/check_env.py   # confirms the GPU is visible
 ```
 
 ## Working agreement
