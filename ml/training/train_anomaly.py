@@ -17,11 +17,21 @@ the threshold would be tuned on the images it is then graded on; here validation
 both the calibration split, and the locked tests stay unseen until ml/export/verify_onnx.py
 grades them at the end. The metrics this script prints are therefore calibration metrics.
 
+Training images must already be at the model input size, shrunk with area averaging by
+ml/training/prepare_inputs.py (default data root data/aip_synth_v0.2_256). The model's own resize
+is then a no-op, so it sees the same pixels as verify_onnx.py and the C++ station code
+(aip::to_model_input); a resize mismatch caused most v0.2 false alarms (devlog step 9).
+
+PatchCore's memory bank is capped at --memory-size patches (default 16384) instead of a fixed
+share of all training patches: it sets the scoring time on the Jetson Nano (ADR-0002 D37) and
+keeps the coreset search inside the training GPU's memory.
+
 The exported model contains anomalib's pre- and post-processing, so its input is an RGB image
 scaled to 0-1 (NCHW float32) and its `pred_score` output is normalized so that 0.5 is the
 PASS/FAIL threshold. See ml/export/README.md for the next steps (verify, TensorRT).
 
 Examples, from the repo root:
+  python ml/training/prepare_inputs.py --src data/aip_synth_v0.2 --size 256
   python ml/training/train_anomaly.py --view top
   python ml/training/train_anomaly.py --view side --backbone resnet18
 """
@@ -30,6 +40,7 @@ import argparse
 import json
 from pathlib import Path
 
+import cv2
 from anomalib.data import Folder
 from anomalib.deploy import ExportType
 from anomalib.engine import Engine
@@ -45,6 +56,22 @@ MODELS = {"patchcore": Patchcore, "padim": Padim}
 
 
 CALIBRATION = "calibration"
+# Feature-map stride of the layers PatchCore uses (layer2 + layer3, upsampled to layer2's grid):
+# a 256 px input gives a 32 x 32 grid, so 1024 patches per image go into the memory bank.
+PATCH_STRIDE = 8
+
+
+def check_input_size(folder: Path, size: int) -> int:
+    """Count the training images and make sure they are already at the model input size."""
+    files = sorted(folder.glob("*.png"))
+    if not files:
+        raise SystemExit(f"no training images in {folder}")
+    h, w = cv2.imread(str(files[0])).shape[:2]
+    if (h, w) != (size, size):
+        raise SystemExit(
+            f"{files[0]} is {w}x{h}, not {size}x{size}: run ml/training/prepare_inputs.py first"
+        )
+    return len(files)
 
 
 def nut_datamodule(root: Path, view: str, workers: int) -> Folder:
@@ -86,8 +113,8 @@ def main() -> None:
     ap.add_argument(
         "--data-root",
         type=Path,
-        default=Path("data/aip_synth_v0.2"),
-        help="Synthetic nut dataset folder, the one holding top/ and side/",
+        default=Path("data/aip_synth_v0.2_256"),
+        help="Prepared nut dataset (prepare_inputs.py), the one holding top/ and side/",
     )
     ap.add_argument("--view", choices=["top", "side"], required=True)
     ap.add_argument("--model", choices=sorted(MODELS), default="patchcore")
@@ -108,12 +135,29 @@ def main() -> None:
         default=Path("ml/runs"),
         help="Run folder root (git-ignored)",
     )
+    ap.add_argument(
+        "--memory-size",
+        type=int,
+        default=16384,
+        help="PatchCore memory bank size in patches (sets Jetson scoring time)",
+    )
     # Background processes that load images while the GPU works.
     ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args()
 
     # Only pass a backbone when one was given, so each model keeps its own default otherwise.
+    size = (a.image_size, a.image_size)
+    n_train = check_input_size(a.data_root / a.view / "train" / "good", a.image_size)
     model_kwargs = {"backbone": a.backbone} if a.backbone else {}
+    model_kwargs["pre_processor"] = MODELS[a.model].configure_pre_processor(
+        image_size=size
+    )
+    ratio = None
+    if a.model == "patchcore":
+        # Share of all training patches to keep so the memory bank holds --memory-size of them.
+        patches = n_train * (a.image_size // PATCH_STRIDE) ** 2
+        ratio = min(1.0, a.memory_size / patches)
+        model_kwargs["coreset_sampling_ratio"] = ratio
     model = MODELS[a.model](**model_kwargs)
     datamodule = nut_datamodule(a.data_root, a.view, a.workers)
 
@@ -133,7 +177,6 @@ def main() -> None:
     # batch of 2, which the exporter can bake in. TensorRT is simplest with fixed shapes anyway.
     # The exported graph includes anomalib's resize + ImageNet normalization on the way in and
     # its score normalization on the way out, so callers only feed RGB pixels scaled to 0-1.
-    size = (a.image_size, a.image_size)
     onnx_path = engine.export(
         model=model,
         export_type=ExportType.ONNX,
@@ -150,6 +193,8 @@ def main() -> None:
         "model": a.model,
         "backbone": a.backbone or "default",
         "input_size": list(size),
+        "train_images": n_train,
+        "coreset_sampling_ratio": ratio,
         # Where the PASS/FAIL threshold was fitted, and where these metrics come from.
         "threshold_fitted_on": CALIBRATION,
         # Metric values come back as tensors; round them to plain floats for JSON.

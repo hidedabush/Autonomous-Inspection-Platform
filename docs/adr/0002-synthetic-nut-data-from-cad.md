@@ -67,6 +67,21 @@ view are few for that much lighting variety.
 | D34 | Strobing | All three ring lights are on for every image; the cameras fire together, so each image also shows the other rings' reflections |
 | D35 | Low-angle light | A low ring light around the fixture (upright band, 35 mm radius, 1–10 mm high) lights the hex flats, which the camera rings alone left nearly black in the side views. The station needs it too |
 
+### Update 2026-12-11: station constraints and one shared image preparation
+The first v0.2 top model still wrongly failed 58% of good calibration nuts, although anomalib's
+own evaluation gave AUROC 0.999. The cause was the resize: the exported model shrinks its input
+with torchvision (bilinear + antialias) during training, while verify_onnx.py and the C++ code
+(`aip::to_model_input`) shrink with area averaging. Feeding the same ONNX model torchvision-resized
+images gave 1% false alarms; area-resized ones gave 61%.
+
+| # | Topic | Decision |
+|---|---|---|
+| D36 | Target device | The original NVIDIA Jetson Nano 4 GB (JetPack 4.6, TensorRT 8.2). Engines are built on the device; the exported ONNX must load in TensorRT 8.2 |
+| D37 | Time budget | Under 1 s per nut for the three images. PatchCore's memory bank is capped at 16,384 patches per model, which sets the scoring time regardless of training-set size |
+| D38 | Room light | The station has a cover that blocks room light. Lighting tolerance only has to cover ring-light ageing and differences between units, so any brightness augmentation stays mild |
+| D39 | Image preparation | One preparation everywhere: a fixed square crop per camera (the whole frame for the renders), then area-average (`cv2.INTER_AREA`) to 256 × 256. Training images are pre-shrunk this way (`ml/training/prepare_inputs.py`), so the model's internal resize is a no-op and training, verification and the Jetson see identical pixels |
+| D40 | Side training set | The shared side model trains on one camera per pose (even poses camera a, odd poses b): 800 images, like the top model. Calibration and the tests keep both side cameras |
+
 ## Consequences
 - The models match our part's geometry and our defect types before any hardware exists, and
   rendering produces as many labelled images as needed.
@@ -84,3 +99,5 @@ view are few for that much lighting variety.
   (D35). Metrics reported before the locked sets
   are opened come from the calibration split only, and the locked results are the ones that
   decide whether to move on to real photos (D27, D28).
+- D39: the real 1080p cameras need their crop box measured once on the station, applied in C++
+  before `aip::to_model_input`, and passed to `prepare_inputs.py --crop` for any training images.

@@ -51,6 +51,9 @@ Date        Step  Change                            One line
 2026-12-08  8     Fair threshold, locked tests      Threshold fitted on calibration only; locked
                                                     splits need --final and are logged; per-nut
                                                     verdict from TensorRT scores
+2026-12-11  9     Shared resize, capped memory      The resize mismatch caused the false alarms;
+                                                    with one area-resize everywhere, calibration
+                                                    per nut: 99% caught, 3% good failed
 
 The entries below explain each step in the order it was made: the problem, what changed, and how
 it was checked.
@@ -509,6 +512,63 @@ numbers mean nothing with 2 training images):
   - ruff format / ruff check pass.
 
 ====================================================================================================
+STEP 9 - 2026-12-11 - Baseline, the resize mismatch, and one shared image preparation
+====================================================================================================
+
+The full v0.2 render (1,410 poses, 4,230 images) finished after one WSL restart (resumed). The
+first resnet18 top model then still wrongly failed 58% of good calibration nuts through TensorRT,
+although anomalib's own evaluation reported AUROC 0.999. The side model was stopped: with 1,600
+training images its coreset search filled the 8 GB GPU, spilled into shared memory and ran at
+1.8 it/s (~24 h left).
+
+Found: the exported model resizes its input inside the graph with torchvision (bilinear +
+antialias), and training fed it 1024 px renders. verify_onnx.py and the C++ aip::to_model_input
+shrink to 256 px first with area averaging (cv2.INTER_AREA). Same ONNX model, same 180 top
+calibration images:
+  resize before the model       AUROC    good wrongly failed   defects caught
+  cv2.INTER_AREA (as the C++)   0.968    61%                   100%
+  torchvision (as training)     0.999     1%                    99%
+The v0.1 false alarms (37.5% of good nuts) most likely had the same cause.
+
+Station constraints from the user (ADR-0002 D36-D38): original Jetson Nano 4 GB, under 1 s per
+nut, a cover that blocks room light.
+
+What changed (ADR-0002 D39, D40):
+  ml/training/prepare_inputs.py (new)
+    Copies a dataset to <src>_<size> with every image cropped (optional per-view box, --crop)
+    and area-averaged to 256 px, masks re-thresholded. Side train keeps one camera per pose
+    (even ids a, odd ids b): 800 images. Labels and render_info copied.
+  ml/training/train_anomaly.py
+    Default data root data/aip_synth_v0.2_256; refuses training images not at the input size.
+    The model's resize is then a no-op (checked: torchvision Resize to the same size returns the
+    input unchanged). --memory-size (default 16384 patches) sets coreset_sampling_ratio from the
+    training-set size (800 x 32 x 32 patches -> 0.02). run_info.json records both.
+  ml/dashboard/dashboard.py, README.md (new)
+    Terminal dashboard: runs prepare, train/check top, train/check side, combine; progress bar,
+    GPU line, results against the pass mark; keys p / r / s / q; --from <step>. Calibration only.
+  README.md: quick start and the dashboard command.
+
+Results, calibration split, TensorRT FP16, resnet18, 256 px, 16,384-patch memory:
+  camera   AUROC   good wrongly failed   caught (visible defects only)
+  top      0.992    3.0% (3 of 100)      cut/fold/missinghole 100%, missingthread 80%
+  side     0.997    0.0% (0 of 200)      cracked/cut/missinghole/missingthread 100%, fold 95%
+  Per nut (FAIL if any camera >= 0.5), 200 nuts:
+    defective nuts caught 99% (99 of 100; the one miss is a cracked nut no camera can see)
+    good nuts wrongly failed 3% (3 of 100, all from the top camera)
+    nuts judged right 98.0%  (v0.1: 88.6%; first v0.2 top alone: 58% false alarms)
+  Calibration pass mark D27 (fresh): >= 95% caught, <= 5% good failed: met on calibration.
+  TensorRT vs ONNX Runtime: max score diff 0.03-0.05, 1-2 verdict flips per camera, all on
+  images scoring within 0.05 of 0.5. TensorRT 3.2-3.5 ms per image on the RTX 4060 laptop.
+  Coreset search ~19 min per model (16,383 picks at ~14 it/s), down from ~24 h for side.
+
+Margins: the top camera has little room. Good top scores reach 0.531 (median 0.452); its lowest
+missingthread scores are 0.456-0.484 and lowest fold 0.539. The side cameras separate clearly
+(good max 0.412, missingthread min 0.601). With only 100 good calibration nuts, 3% is 3 nuts, so
+the locked fresh test could land either side of the 5% mark.
+
+Not yet measured: time on the Jetson Nano itself (engines must be built there, TensorRT 8.2).
+
+====================================================================================================
 KNOWN ISSUES AND FOLLOW-UPS
 ====================================================================================================
 
@@ -516,10 +576,11 @@ KNOWN ISSUES AND FOLLOW-UPS
 [ ] Camera spec unknown: renders use a square 1024x1024 placeholder (D20) until the station
     cameras are chosen.
 [ ] Backbone choice: resnet18 recommended from step 5; waiting on the user.
-[ ] Threshold: anomalib's automatic 0.5 gives 30% false alarms on the top view. Options to decide
-    with the user: recalibrate on more good images, larger input, tighter crop, more training
-    data, lighting.
-[ ] Top view separates poorly (AUROC ~0.85); cracks are never visible from the top.
+[x] Threshold / false alarms: caused by the resize mismatch (step 9); 3% on v0.2 calibration.
+[ ] Top view has a thin margin (good up to 0.531, missingthread down to 0.456); cracks are never
+    visible from the top. Options: a per-camera PASS/FAIL line, input 384, more memory.
+[ ] Jetson Nano: check the ONNX loads in TensorRT 8.2 and measure time per nut on the device.
+[ ] Real cameras: measure the crop box per camera and apply it in C++ before to_model_input.
 [ ] C++ pipeline runs one classifier; a nut needs two models (top, side) over three camera images,
     a fixed square crop per camera, and a combined verdict.
 [ ] Hardware: the station needs three cameras (top + two sides 180 degrees apart, 25 degrees down).
